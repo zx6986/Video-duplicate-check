@@ -19,6 +19,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import tkinter as tk
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)                 # 工具目录（duplicate_finder.py 所在）
@@ -246,6 +247,32 @@ class JunctionCycleTest(unittest.TestCase):
                 os.rmdir(loop)
             rm_rf(base)
 
+    def test_junction_to_outside_is_still_scanned(self):
+        """去重只能跳过「已经扫过的真实目录」：指向扫描根之外的 junction 必须照常下钻。"""
+        base = temp_dir()
+        try:
+            outside = os.path.join(base, "outside")
+            root = os.path.join(base, "root")
+            os.makedirs(outside)
+            os.makedirs(root)
+            with open(os.path.join(outside, "X.txt"), "wb") as fh:
+                fh.write(b"x" * 2048)
+            link = os.path.join(root, "link")
+            r = subprocess.run(["cmd", "/c", "mklink", "/J", link, outside],
+                               capture_output=True, text=True)
+            if r.returncode != 0:
+                self.skipTest(f"无法创建 junction: {r.stdout} {r.stderr}")
+            res = m.scan_folder(root, include_sub=True, min_size=1,
+                                need_content=True, need_name=False, need_similar=False)
+            self.assertEqual(res.scanned, 1,
+                             "指向扫描根之外的 junction 被跳过了 —— 这是在漏文件")
+            self.assertEqual([os.path.basename(p) for p, _s, _n in res.files], ["X.txt"])
+        finally:
+            link = os.path.join(base, "root", "link")
+            if os.path.exists(link):
+                os.rmdir(link)
+            rm_rf(base)
+
 
 # ==========================================================================
 # 4. 覆盖率判定：必须在「所有过关窗口」里取最优，而不是只看平均距离最小的那个
@@ -299,6 +326,221 @@ class ContainmentGateTest(unittest.TestCase):
             else:
                 self.assertIsNotNone(hit, f"漏检: 期望 pos={best[0]} nn={nn} mm={mm}")
                 self.assertEqual(hit["pos"], best[0])
+
+
+def scan_files(folder: str) -> list:
+    """把目录里的文件整理成 scan_folder/scan_similar_videos 要的 (路径, 字节, 文件名)。"""
+    out = []
+    with os.scandir(folder) as it:
+        for e in it:
+            if e.is_file():
+                st = e.stat()
+                out.append((e.path, st.st_size, e.name))
+    return out
+
+
+def all_node_texts(tree, item="") -> list:
+    out = []
+    for child in tree.get_children(item):
+        out.append(tree.item(child, "text"))
+        out.extend(all_node_texts(tree, child))
+    return out
+
+
+# ==========================================================================
+# 5. 缓存键：参数化 + 纳秒 mtime（B3 / B4）
+# ==========================================================================
+class CacheKeyTest(unittest.TestCase):
+    def test_tag_carries_hash_size_and_max_frames(self):
+        self.assertNotEqual(m.cache_tag("cv", 2.0, 32, 2000), m.cache_tag("cv", 2.0, 16, 2000))
+        self.assertNotEqual(m.cache_tag("cv", 2.0, 32, 2000), m.cache_tag("cv", 2.0, 32, 1000))
+        self.assertNotEqual(m.cache_tag("cv", 2.0, 32, 2000), m.cache_tag("ff", 2.0, 32, 2000))
+        self.assertNotIn("|", m.cache_tag("uni", 12, 32, 0))      # 分隔符只能用 |
+        self.assertEqual(m.cache_tag("uni", 12, 32, 0), "uni:12:h32:f0")
+
+    def test_key_uses_nanosecond_mtime(self):
+        d = temp_dir()
+        try:
+            p = os.path.join(d, "v.mp4")
+            with open(p, "wb") as fh:
+                fh.write(b"x" * 4096)
+            k1 = m.video_cache_key(p, "cv:2:h32:f2000")
+            self.assertIsNotNone(k1)
+            st = os.stat(p)
+            self.assertEqual(m._cache_mtime(k1), float(st.st_mtime_ns))
+            os.utime(p, ns=(st.st_atime_ns, st.st_mtime_ns + 1000))   # NTFS 100ns 粒度
+            self.assertNotEqual(k1, m.video_cache_key(p, "cv:2:h32:f2000"))
+        finally:
+            rm_rf(d)
+
+    def test_cache_version_bumped(self):
+        self.assertEqual(m.CACHE_VERSION, 5)
+
+
+# ==========================================================================
+# 6. 「命中缓存」必须按实际用到的键统计（B1）
+# ==========================================================================
+@unittest.skipUnless(os.path.isdir(FIX_DENSE) and m.find_ffmpeg(),
+                     "需要示例素材与 ffmpeg")
+class CacheHitCountTest(unittest.TestCase):
+    def test_reused_counts_only_keys_actually_used(self):
+        """缓存里只有 cv: 键、而本批走 ffmpeg 时，不得报成「命中缓存」。"""
+        files = scan_files(FIX_DENSE)
+        n_videos = sum(1 for _p, sz, name in files
+                       if sz >= 1024 and os.path.splitext(name)[1].lower() in m.VIDEO_EXTS)
+        cache_path = os.path.join(temp_dir(), "cache.json")
+
+        def run(mode):
+            stats: dict = {}
+            m.scan_similar_videos(files, dense=True, dense_interval=2.0, decode_mode=mode,
+                                  cache_path=cache_path, status=lambda _m: None, stats=stats)
+            return stats.get("reused", 0)
+
+        self.assertEqual(run("auto"), 0)      # 冷缓存：一个都不该算命中
+        # auto 走的是 cv 管线（本批多为小文件）；改成强制 ffmpeg 后指纹键不同，
+        # 全部要重新解码 —— 旧实现按「该文件可能用到的任一键」统计，会虚报 N/N
+        self.assertEqual(run("gpu"), 0, "把重新解码报成了命中缓存")
+        self.assertEqual(run("gpu"), n_videos)   # 同一条管线再跑一次才是真命中
+
+
+# ==========================================================================
+# 7. 同名组大文件不全文重读、如实标注「未校验内容」（C1）
+# ==========================================================================
+class NameHashLimitTest(unittest.TestCase):
+    def test_big_name_group_is_not_read_and_is_marked(self):
+        d = temp_dir()
+        old = m.NAME_HASH_LIMIT
+        try:
+            for sub in ("a", "b"):
+                os.makedirs(os.path.join(d, sub))
+                with open(os.path.join(d, sub, "same.bin"), "wb") as fh:
+                    fh.write(b"x" * 2048)
+            m.NAME_HASH_LIMIT = 1024        # 把门槛压到 1KB，让 2KB 的文件算「大文件」
+            res = m.scan_folder(d, include_sub=True, min_size=1, need_content=False,
+                                need_name=True, need_similar=False)
+            self.assertEqual(len(res.name_groups), 1)
+            self.assertEqual(len(res.name_groups[0]), 2)
+            self.assertEqual(res.hash_map, {}, "超过门槛的同名组不该被全文重读")
+
+            root = tk.Tk()
+            root.withdraw()
+            try:
+                app = m.App(root)
+                app.result = res
+                app.render()
+                self.assertTrue(any("未校验内容" in t for t in all_node_texts(app.tree)),
+                                "超大同名组必须如实标注「未校验内容」")
+            finally:
+                root.destroy()
+        finally:
+            m.NAME_HASH_LIMIT = old
+            rm_rf(d)
+
+
+# ==========================================================================
+# 8. 硬链接：不虚报「可清理空间」（D3）
+# ==========================================================================
+class HardlinkTest(unittest.TestCase):
+    def test_hardlinks_do_not_inflate_wasted_bytes(self):
+        d = temp_dir()
+        try:
+            src = os.path.join(d, "原文件.bin")
+            with open(src, "wb") as fh:
+                fh.write(b"y" * 2048)
+            link = os.path.join(d, "硬链接.bin")
+            try:
+                os.link(src, link)
+            except OSError as exc:
+                self.skipTest(f"该文件系统不支持硬链接：{exc}")
+            res = m.scan_folder(d, include_sub=True, min_size=1, need_content=True,
+                                need_name=False, need_similar=False)
+            self.assertEqual(len(res.content_groups), 1)
+            self.assertEqual(len(res.content_groups[0]), 2)
+            self.assertEqual(len(res.inode_map), 2, "硬链接应被记进 inode_map")
+            self.assertEqual(res.wasted_bytes, 0, "硬链接不额外占空间，不该算进可清理空间")
+        finally:
+            rm_rf(d)
+
+
+# ==========================================================================
+# 9. 解码失败不再静默（C3）
+# ==========================================================================
+@unittest.skipUnless(m.load_cv2() is not None, "需要 OpenCV")
+class UndecodableTest(unittest.TestCase):
+    def test_broken_video_is_reported(self):
+        d = temp_dir()
+        try:
+            for name in ("坏了1.mp4", "坏了2.mp4"):
+                with open(os.path.join(d, name), "wb") as fh:
+                    fh.write(b"not a real video" * 200)
+            msgs: list = []
+            res = m.scan_folder(d, include_sub=True, min_size=1, need_content=False,
+                                need_name=False, need_similar=True, status=msgs.append)
+            bad = res.video_stats.get("undecodable") or []
+            self.assertEqual(sorted(bad), ["坏了1.mp4", "坏了2.mp4"])
+            self.assertTrue(any("无法解码" in s for s in msgs), "状态栏应提示无法解码")
+        finally:
+            rm_rf(d)
+
+
+# ==========================================================================
+# 10. CSV 公式注入防护（D4）
+# ==========================================================================
+class CsvSafeTest(unittest.TestCase):
+    def test_formula_like_values_are_prefixed(self):
+        self.assertEqual(m.csv_safe("=1+1.xlsx"), "'=1+1.xlsx")
+        self.assertEqual(m.csv_safe("+cmd.bat"), "'+cmd.bat")
+        self.assertEqual(m.csv_safe("-2.mp4"), "'-2.mp4")
+        self.assertEqual(m.csv_safe("@home.txt"), "'@home.txt")
+        self.assertEqual(m.csv_safe("正常 文件.mp4"), "正常 文件.mp4")
+        self.assertEqual(m.csv_safe(123), 123)
+
+
+# ==========================================================================
+# 11. 界面：折叠提示必须活下来（B2）+ 硬链接标注（D3）
+# ==========================================================================
+class UiHintTest(unittest.TestCase):
+    def setUp(self):
+        try:
+            self.root = tk.Tk()
+        except tk.TclError as exc:
+            self.skipTest(f"没有可用的显示环境：{exc}")
+        self.root.withdraw()
+        self.app = m.App(self.root)
+
+    def tearDown(self):
+        self.root.destroy()
+
+    def test_lazy_hint_survives_summary(self):
+        res = m.ScanResult()
+        res.scanned = 500
+        res.seconds = 1.0
+        for g in range(100):                     # 超过 LAZY_GROUP_LIMIT
+            group = []
+            for k in range(5):
+                p = rf"D:\fake\dir{g:03d}\f{k}.bin"
+                group.append((p, 1000 * (g + 1), f"f{k}.bin"))
+                res.hash_map[p] = f"{g:040x}"
+            res.content_groups.append(group)
+        self.app.result = res
+        self.app.on_result(res)
+        self.assertIn("折叠", self.app.status_var.get(), "折叠提示被摘要盖掉了")
+        self.assertEqual(len(self.app.tree.get_children()), 1)      # 只有分区行
+        self.assertEqual(len(self.app._lazy_nodes), 100)
+
+    def test_hardlink_is_annotated_in_tree(self):
+        res = m.ScanResult()
+        paths = [r"D:\fake\A.bin", r"D:\fake\B.bin"]
+        res.content_groups = [[(p, 2048, os.path.basename(p)) for p in paths]]
+        res.inode_map = {p: (1, 42) for p in paths}
+        self.app.result = res
+        self.app.render()
+        infos = []
+        for sec in self.app.tree.get_children():
+            for grp in self.app.tree.get_children(sec):
+                for f in self.app.tree.get_children(grp):
+                    infos.append(self.app.tree.item(f, "values")[2])
+        self.assertTrue(all("硬链接" in i for i in infos), f"硬链接未标注: {infos}")
 
 
 if __name__ == "__main__":

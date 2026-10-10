@@ -50,14 +50,27 @@ python duplicate_finder.py
 ## 目录结构
 
 ```
-duplicate_finder.py        主程序（单文件，约 95 KB）
+duplicate_finder.py        主程序（单文件，约 110 KB）
 启动工具.bat                静默启动器
 launch_with_log.bat        带日志窗口的启动器（排错用）
 使用说明.md                 完整文档：用法、原理、性能实测、限制
+tests/test_regression.py   回归测试（标准库 unittest，不用装任何东西）
+代码审查报告.md             代码审查结论与实测证据
+优化计划-第四轮.md           优化项、批次、验收标准
 ```
 
+跑回归测试（把示例素材当 fixture，缺素材的用例会自动跳过）：
+
+```bat
+python -m unittest discover -s tests -v
+```
+
+覆盖：两套示例素材的分组/定位/匹配帧、目录 junction 成环与「指向外部仍要下钻」、
+覆盖率判定不漏检、排序可复现、缓存键与命中统计、同名组大文件不重读、硬链接不虚报空间、
+CSV 公式注入防护、界面懒加载提示。
+
 运行后在工具目录会生成 `similar_video_cache.json`（视频指纹缓存，文件一改自动失效），
-已通过 `.gitignore` 排除。
+已通过 `.gitignore` 排除；界面右下角有「清空指纹缓存」。
 
 ## 运行环境
 
