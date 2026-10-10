@@ -46,35 +46,26 @@ def _writable(d: str) -> bool:
 
 
 def temp_dir() -> str:
-    """建一个「确认可写」的临时目录。
+    """建一个「确认可写、用完能删」的临时目录。
 
-    注意：`tempfile.mkdtemp` 建的目录（创建时带 0700）在 DSH 沙箱下连文件都写不进去
-    （连 chmod 都被拒），所以每个候选都要探一次；实在不行就自己用 os.makedirs 建唯一目录。
+    刻意不用 `tempfile.mkdtemp`：它以 0700 权限建目录，在受限会话（DSH 沙箱）里由此
+    产生的权限条目连自己都写不进、更删不掉，会留下一堆清不掉的空目录。改成自己用
+    `os.makedirs` 建唯一目录，行为等价，在受限与不受限会话里都可写可删（实测）。
     """
     import uuid
-    bases = (None, os.path.join(ROOT, ".testtmp"))
     last = None
-    for base in bases:
-        try:
-            if base:
-                os.makedirs(base, exist_ok=True)
-            d = tempfile.mkdtemp(prefix="df_test_", dir=base)
-        except OSError as exc:
-            last = exc
-            continue
-        if _writable(d):
-            return d
-        rm_rf(d)                       # mkdtemp 的目录在这里用不了，别留下垃圾
-    for base in bases:                 # 兜底：普通创建模式（沙箱下可写）
+    for base in (None, os.path.join(ROOT, ".testtmp")):
         try:
             if base:
                 os.makedirs(base, exist_ok=True)
             d = os.path.join(base or tempfile.gettempdir(), "df_test_" + uuid.uuid4().hex[:8])
             os.makedirs(d, exist_ok=True)
-            if _writable(d):
-                return d
         except OSError as exc:
             last = exc
+            continue
+        if _writable(d):
+            return d
+        rm_rf(d)                       # 用不了就别留下垃圾
     raise unittest.SkipTest(f"没有可写的临时目录：{last}")
 
 
