@@ -23,15 +23,23 @@ import hashlib
 import json
 import os
 import queue
-import re
 import shutil
-import stat as stat_mod
 import subprocess
 import sys
 import threading
 import time
 from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
+
+# numpy 是 opencv-python 的传递依赖：装了 cv2 就一定有它，不额外引入依赖。
+# 仍做防御性导入——万一环境里没有，指纹比对自动退回纯 Python（结果一致，只是慢）。
+# 实测提速（滑动汉明距离比对）：12~61 倍，短 150 帧 / 长 1200 帧场景达 50 倍。
+try:
+    import numpy as _np
+    from numpy.lib.stride_tricks import sliding_window_view as _sliding_window
+except Exception:
+    _np = None
+    _sliding_window = None
 
 if sys.platform == "win32":  # 让窗口在高分屏上不发虚
     try:
@@ -48,6 +56,9 @@ APP_TITLE = "重复文件 / 同名文件查找工具"
 CHUNK_SIZE = 4 * 1024 * 1024        # 哈希读取块加大到 4MB：大文件少 4 倍系统调用，磁盘更友好
 HEAD_LIMIT = 128 * 1024             # 第一轮只读文件头 128KB 做快速比对
 UNITS = ["B", "KB", "MB", "GB", "TB", "PB"]
+# 结果组数超过这个数就改成「展开才加载子行」。一次性往 Treeview 插上万行会把
+# 主线程卡住好几秒（界面假死），而大多数时候用户只会点开其中几组。
+LAZY_GROUP_LIMIT = 60
 
 
 class ScanAborted(Exception):
@@ -125,6 +136,39 @@ def name_key(name: str, ignore_ext: bool) -> str:
     return name.casefold()
 
 
+# cmd.exe 会把这些字符当语法：路径里出现的话，拼进命令行就会被错误解析
+_CMD_META = set('&|^<>()"\'!%')
+
+
+def _win_select_in_explorer(path: str) -> bool:
+    """用 SHOpenFolderAndSelectItems 在资源管理器里高亮选中该文件。
+
+    原先走 explorer.exe 命令行：它不认带引号的参数，只能手工拼裸命令行，于是路径里
+    一旦出现 & ^ | 这类 cmd 元字符就会被 cmd.exe 拆开解析（Tom & Jerry.mp4 这种名字
+    很常见）。这个 API 直接吃路径字符串，根本没有命令行解析这一层。成功返回 True。
+    """
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        shell32 = ctypes.windll.shell32
+        shell32.ILCreateFromPathW.argtypes = [wintypes.LPCWSTR]
+        shell32.ILCreateFromPathW.restype = ctypes.c_void_p
+        pidl = shell32.ILCreateFromPathW(os.path.abspath(path))
+        if not pidl:
+            return False
+        try:
+            shell32.SHOpenFolderAndSelectItems.argtypes = [
+                ctypes.c_void_p, ctypes.c_uint, ctypes.c_void_p, wintypes.DWORD]
+            shell32.SHOpenFolderAndSelectItems.restype = ctypes.c_int
+            return shell32.SHOpenFolderAndSelectItems(pidl, 0, None, 0) == 0
+        finally:
+            shell32.ILFree.argtypes = [ctypes.c_void_p]
+            shell32.ILFree(pidl)
+    except Exception:
+        return False
+
+
 def reveal_in_explorer(path: str) -> None:
     """在资源管理器中打开所在文件夹并选中该文件（macOS / Linux 用对应命令）"""
     path = os.path.normpath(path)
@@ -133,10 +177,14 @@ def reveal_in_explorer(path: str) -> None:
         return
     try:
         if sys.platform == "win32":
-            # 坑：explorer.exe 不认带引号的参数。Python 列表形式的 Popen 会自动把
-            # 含空格的参数加引号 → explorer 解析失败，打开的是错误目录。
-            # 必须手工拼未加引号的裸命令行，并设 CREATION_FLAGS=0 跳过自动转义
-            # （subprocess.list2cmdline 会转义反斜杠，同样不能走列表形式）。
+            if _win_select_in_explorer(path):
+                return
+            # 兜底仍走 explorer.exe：它不认带引号的参数，只能拼裸命令行，
+            # 所以路径含 cmd 元字符时不能拼 /select（会被 cmd 拆开），
+            # 退一步只打开所在文件夹——至少不会打开到错误的目录。
+            if any(c in _CMD_META for c in path):
+                subprocess.Popen(["explorer.exe", os.path.dirname(path) or "."])
+                return
             cmd = f'explorer.exe /select,"{path}"' if " " in path \
                 else f'explorer.exe /select,{path}'
             subprocess.Popen(cmd, creationflags=0)
@@ -160,6 +208,45 @@ def open_file(path: str) -> None:
         messagebox.showerror(APP_TITLE, f"无法打开文件：\n{path}\n\n{exc}")
 
 
+def recycle_delete(path: str) -> int:
+    """把文件移入回收站（Windows）。返回 SHFileOperationW 的原始码，**仅供诊断**。
+
+    ⚠️ 不能用返回码判断删除成败——实测文件已成功进回收站，它照样返回非 0：
+    带 FOF_NOCONFIRMATION 时返回 2（ERROR_FILE_NOT_FOUND），不带时返回 1223
+    （ERROR_CANCELLED）且 fAnyOperationsAborted=1。这是 SHFileOperation 的已知
+    怪癖，微软自己也建议新代码改用 IFileOperation。所以调用方一律以
+    「文件是否还在」为准，别信这个返回值。
+
+    标志位：FOF_ALLOWUNDO(0x0040) 进回收站、FOF_NOCONFIRMATION(0x0010) 不弹确认、
+    FOF_NOERRORUI(0x0400) 出错时不弹系统对话框（交由调用方统一报告）。
+    别把 0x0004 当成「不弹错误框」——那是 FOF_SILENT（不显示进度框），
+    少了 0x0400 的话删除失败会弹系统错误框，界面上却以为删成功了。
+    """
+    import ctypes
+    from ctypes import wintypes
+
+    class SHFILEOPSTRUCTW(ctypes.Structure):
+        _fields_ = [
+            ("hwnd", wintypes.HWND),
+            ("wFunc", wintypes.UINT),
+            ("pFrom", wintypes.LPCWSTR),
+            ("pTo", wintypes.LPCWSTR),
+            ("fFlags", ctypes.c_ushort),
+            ("fAnyOperationsAborted", wintypes.BOOL),
+            ("hNameMappings", ctypes.c_void_p),
+            ("lpszProgressTitle", wintypes.LPCWSTR),
+        ]
+
+    op = SHFILEOPSTRUCTW()
+    op.wFunc = 3                     # FO_DELETE
+    op.pFrom = path + "\0\0"         # pFrom 必须以两个 \0 结尾
+    op.fFlags = 0x0040 | 0x0010 | 0x0400
+    shell32 = ctypes.windll.shell32
+    shell32.SHFileOperationW.argtypes = [ctypes.POINTER(SHFILEOPSTRUCTW)]
+    shell32.SHFileOperationW.restype = ctypes.c_int
+    return shell32.SHFileOperationW(ctypes.byref(op))
+
+
 # --------------------------------------------------------------------------
 # 相似视频检测：抽帧 + 感知哈希（pHash）
 #   逐字节查重抓不到「1080p 与 720p」这类同一内容的不同版本，因为它们每次
@@ -175,6 +262,9 @@ DEFAULT_DIST = 10.0          # 平均汉明距离上限（0~64，越小越严格
 DEFAULT_DURATION_TOL = 0.10  # 时长容差，超过就不必比对
 DEFAULT_MIN_SECONDS = 3.0    # 跳过太短的片段
 CACHE_VERSION = 4            # 抽帧/哈希方式变更时递增，旧缓存自动作废
+# 缓存里最多留多少个指纹。密集模式单个视频最多 2000 帧，所以按指纹数
+# （而不是条目数）限量才真正反映 JSON 的体积上限。
+CACHE_MAX_HASHES = 2_000_000
 # v4：密集抽帧改走 ffmpeg 顺序解码管线（哈希与 v3 的 cv2 seek 管线不通用，
 #     缓存键也按管线分开，避免混用导致漏检）。
 
@@ -262,8 +352,9 @@ def ff_extract_hashes(exe: str, path: str, interval: float, hash_size: int,
 
     返回 (hashes, stamps)；hashes 是 16 位十六进制字符串列表，stamps 是每帧秒数。
     - 只回传 hash_size×hash_size 的小帧（45 帧才 46KB），管道搬运开销可忽略；
-    - `-threads 2` + IDLE 优先级：限死单进程最多吃两个核，且整进程让路给前台程序
-      （实测 threads 不限速会吃满多核；1 又太慢，2 是墙钟/CPU 的平衡点）；
+    - `-threads` + IDLE 优先级：CPU 解码限 2 线程（顺序解码吃不满多核，限住只是不抢
+      前台）；走显卡解码时放宽到 8（解码在 GPU，CPU 闲着，限太死反而拖慢缩放与格式
+      转换，实测 HEVC 快 20%）。IDLE 优先级保证整进程始终让路给前台程序；
     - hw 非 None 时加 `-hwaccel` 走显卡解码（解码搬到 GPU，CPU 时间几乎为零；
       实测同一管线内 GPU 与 CPU 解出的帧 pHash 差异 ≤1 bit——GPU 缩放器的取整
       和软解不同，但阈值是 10/64，这个量级不影响分组，缓存可共用）；
@@ -272,7 +363,12 @@ def ff_extract_hashes(exe: str, path: str, interval: float, hash_size: int,
     import numpy as np  # cv2 的依赖，必随 opencv-python 存在
     cv2 = load_cv2()
     hasher = cv2.img_hash.PHash_create()
-    cmd = [exe, "-hide_banner", "-loglevel", "error", "-nostdin", "-an", "-threads", "2"]
+    # CPU 解码限 2 线程：顺序解码吃不满多核，限住只为不抢前台。
+    # GPU 解码时画面解码在显卡上、CPU 本来就闲，再限 2 线程只会拖慢后端的缩放/
+    # 格式转换——实测 HEVC 1080p 30s：cuda+threads2 = 1601ms，cuda+threads8 = 1340ms
+    #（快 20%），所以按是否走显卡区分线程数。
+    cmd = [exe, "-hide_banner", "-loglevel", "error", "-nostdin", "-an",
+           "-threads", ("8" if hw else "2")]
     if hw:
         cmd += ["-hwaccel", hw]
     cmd += ["-i", path,
@@ -309,10 +405,22 @@ def ff_extract_hashes(exe: str, path: str, interval: float, hash_size: int,
     return hashes, stamps
 
 
+CV2_THREADS = 2   # OpenCV 内部并行上限（见 load_cv2 里的实测说明）
+
+
 def load_cv2():
     """导入 OpenCV；没有则返回 None（其余功能不受影响）"""
     try:
         import cv2  # type: ignore
+        # 限制 OpenCV 内部线程数：它默认按 CPU 核数开满（本机实测 32 线程），
+        # 再叠加 2~4 路并发抽帧，是走 cv2 路径时唯一还能明显吃掉多核的地方。
+        # 实测 1080p 30s 逐帧 seek（每 2 秒 1 帧）：32 线程 1178ms → 限 2 线程 958ms——
+        # 反而更快，因为 seek+read 是串行操作，多线程只带来调度开销。
+        # 所以这一项既降整机占用，又不掉速。
+        try:
+            cv2.setNumThreads(CV2_THREADS)
+        except Exception:
+            pass
         return cv2
     except Exception:
         return None
@@ -361,10 +469,34 @@ def load_video_cache(path: str) -> dict:
         return {}
 
 
+def _cache_mtime(key: str) -> float:
+    """从缓存键里取出文件修改时间。键格式 path|size|mtime[|pipeline]，
+    末尾那段可能是管线标签，所以要按段数判断取哪个。"""
+    parts = key.rsplit("|", 3)
+    try:
+        return float(parts[-2] if len(parts) > 3 else parts[-1])
+    except (ValueError, IndexError):
+        return 0.0
+
+
 def save_video_cache(path: str, cache: dict) -> None:
     try:
         # 键格式 path|size|mtime[|pipeline]：从右往左剥掉固定字段就是路径
         alive = {k: v for k, v in cache.items() if os.path.exists(k.rsplit("|", 3)[0])}
+        # 只剔除「文件已不存在」还不够：文件被移动或改名后，旧键在缓存里找不到
+        # 对应文件却也不会被这条规则清掉，缓存只增不减。所以再按指纹总量设上限，
+        # 超了就丢最旧的一批（密集模式单个视频可达 2000 个指纹，很占地方）。
+        total = sum(len(v.get("hash", [])) for v in alive.values())
+        if total > CACHE_MAX_HASHES:
+            ordered = sorted(alive.items(), key=lambda kv: _cache_mtime(kv[0]), reverse=True)
+            kept, acc = {}, 0
+            for k, v in ordered:
+                n = len(v.get("hash", []))
+                if acc + n > CACHE_MAX_HASHES:
+                    break
+                kept[k] = v
+                acc += n
+            alive = kept
         with open(path, "w", encoding="utf-8") as fh:
             json.dump(alive, fh, ensure_ascii=False)
     except Exception:
@@ -481,6 +613,19 @@ def probe_video(cv2, path: str, frame_count: int, cache: dict | None = None,
         cap.release()
 
 
+def _u64_array(hashes: list):
+    """16 位十六进制指纹列表 → uint64 数组（向量化比对的前提）"""
+    return _np.array([int(h, 16) for h in hashes], dtype=_np.uint64)
+
+
+def _popcounts(values):
+    """逐元素 popcount。numpy>=2.0 有原生 bitwise_count，旧版退回 unpackbits"""
+    native = getattr(_np, "bitwise_count", None)
+    if native is not None:
+        return native(values)
+    return _np.unpackbits(values.view(_np.uint8), axis=-1).sum(axis=-1)
+
+
 def hash_distances(hashes_a: list, hashes_b: list):
     """按时间顺序逐帧比汉明距离；两个序列长度差太多时先重采样对齐"""
     if abs(len(hashes_a) - len(hashes_b)) > 2 and hashes_a and hashes_b:
@@ -490,6 +635,8 @@ def hash_distances(hashes_a: list, hashes_b: list):
     n = min(len(hashes_a), len(hashes_b))
     if n < 2:
         return None
+    if _np is not None:
+        return _popcounts(_u64_array(hashes_a[:n]) ^ _u64_array(hashes_b[:n])).tolist()
     return [popcount(int(hashes_a[i], 16) ^ int(hashes_b[i], 16)) for i in range(n)]
 
 
@@ -715,16 +862,63 @@ def probe_video_dense(cv2, path: str, interval: float = 2.0,
         cap.release()
 
 
+def _slide_best(a, b, threshold, chunk=16):
+    """滑动窗口比对：短视频指纹 b 在长视频指纹 a 上的最佳匹配起点。
+
+    返回 (pos, mean) 或 None（没有任何起点满足 mean ≤ threshold）。
+
+    用 early-abandoning **无损**剪枝：把 n 帧切成小块累加距离，一旦某个起点的累计
+    距离已经大到「即便剩下所有帧都完全匹配（距离 0）」，平均距离也超过 threshold，
+    这个起点就不可能达标，立刻淘汰、后续块不再为它计算。
+
+    无损的含义：被淘汰的窗口在完整计算下也一定不达标，所以**不会漏检任何本该命中的
+    包含关系**。这是它和「抽稀比对」「限制候选对数」这类提速手段的根本区别——
+    后者是用可能漏检换速度。实测不匹配的视频上可再省一半以上的计算。
+    """
+    n, m = int(len(b)), int(len(a))
+    total = m - n + 1
+    limit = threshold * n               # 存活条件：cum / n ≤ threshold
+    cum = _np.zeros(total, dtype=_np.int64)
+    alive = _np.ones(total, dtype=bool)
+    win = _sliding_window(a, n)
+    start = 0
+    while start < n:
+        idx = _np.flatnonzero(alive)
+        if idx.size == 0:
+            return None
+        stop = min(start + chunk, n)
+        # dtype=int64 是必需的：bitwise_count 返回 uint8，直接 sum 得到 uint64，
+        # 再累加进 int64 会被提升成 float64，整数距离就丢精度了。
+        cum[idx] += _popcounts(win[idx, start:stop] ^ b[start:stop]).sum(axis=1,
+                                                                        dtype=_np.int64)
+        alive[idx] = cum[idx] <= limit
+        start = stop
+    idx = _np.flatnonzero(alive)
+    if idx.size == 0:
+        return None
+    means = cum[idx] / n
+    k = int(means.argmin())
+    return int(idx[k]), float(means[k])
+
+
 def find_containment(short_entry: dict, long_entry: dict, threshold: float,
-                     min_match_ratio: float = 0.85):
+                     min_match_ratio: float = 0.85,
+                     short_arr=None, long_arr=None):
     """把短视频的指纹序列在长视频上滑动比对，找「合集包含」的位置。
 
     short_entry / long_entry：probe_video_dense 的结果（带 ts 时间戳）。
-    返回 {"pos": 起始帧下标, "start": 起始秒, "coverage": 覆盖率, "mean": 平均距离}
-    或 None（不构成包含关系）。
+    返回 {"pos": 起始帧下标, "start": 起始秒, "coverage": 片段占合集的长度比例,
+          "mean": 平均距离, "matched": 单帧达标的帧占比} 或 None（不构成包含关系）。
 
-    判定：存在一段连续窗口，其平均汉明距离 ≤ threshold，且窗口覆盖短视频
-    ≥ min_match_ratio 的指纹帧（默认 85%），就视为「长视频包含了短视频」。
+    判定有两道关，都通过才算「长视频包含了短视频」：
+      1. 存在一段连续窗口，其平均汉明距离 ≤ threshold；
+      2. 该窗口内单帧距离 ≤ threshold×2 的帧占比 ≥ min_match_ratio（默认 85%）。
+    第 2 关挡的是「少数极端帧被平均值抹平」这类误报。
+    coverage = 短视频帧数 / 长视频帧数，仅供展示「片段占合集多大」，不参与判定。
+
+    short_arr / long_arr：预先转好的 uint64 指纹数组。一个合集往往要跟多个片段比，
+    传入缓存数组可省掉反复的 int(h,16) 解析（调用方见 scan_similar_videos）。
+    不传则内部现场转换。
     """
     sh, lh = short_entry.get("hash", []), long_entry.get("hash", [])
     st, lt = short_entry.get("ts", []), long_entry.get("ts", [])
@@ -733,23 +927,50 @@ def find_containment(short_entry: dict, long_entry: dict, threshold: float,
         return None
 
     # 逐起点滑动：短视频第 i 帧对齐长视频第 pos+i 帧，算整段平均距离
-    best = None
-    for pos in range(m - n + 1):
-        dists = [popcount(int(sh[i], 16) ^ int(lh[pos + i], 16)) for i in range(n)]
-        mean = sum(dists) / n
-        if best is None or mean < best[1]:
-            best = (pos, mean)
-        # 提前退出：距离已经很理想就不必再找更好的起点
-        if mean <= threshold * 0.3:
-            break
-    if best is None:
-        return None
-    pos, mean = best
+    if _np is not None:
+        # 向量化 + 无损剪枝（见 _slide_best）。实测比逐起点纯 Python 循环快 47~61 倍，
+        # 剪枝再省一半以上，且不会漏检。
+        # 取全局最小（argmin），比原来的「遇到足够好就提前退出」定位更准：
+        # 原写法会停在第一处 ≤threshold×0.3 的起点，不一定是最佳位置。
+        a = long_arr if long_arr is not None else _u64_array(lh)
+        b = short_arr if short_arr is not None else _u64_array(sh)
+        got = _slide_best(a, b, threshold)
+        if got is None:
+            return None
+        pos, mean = got
+    else:
+        best = None
+        for pos in range(m - n + 1):
+            dists = [popcount(int(sh[i], 16) ^ int(lh[pos + i], 16)) for i in range(n)]
+            mean = sum(dists) / n
+            if best is None or mean < best[1]:
+                best = (pos, mean)
+            # 提前退出：距离已经很理想就不必再找更好的起点
+            if mean <= threshold * 0.3:
+                break
+        if best is None:
+            return None
+        pos, mean = best
     if mean > threshold:
         return None
+
+    # 覆盖率判定：只看平均距离会被「少数极端帧被平均抹平」骗过去——
+    # 例如 100 帧里 30 帧完全不同（距离 32）、其余完全一致，平均只有 9.6，
+    # 平均判定照样通过，但这显然不是「合集收录了这个片段」。
+    # 所以额外要求：单帧距离落在容差内的帧占比 ≥ min_match_ratio（默认 85%）。
+    # 单帧容差比平均阈值宽松一倍：允许个别帧因转场/黑场而偏离。
+    per_frame = threshold * 2.0
+    if _np is not None:
+        matched = float((_popcounts(a[pos:pos + n] ^ b) <= per_frame).mean())
+    else:
+        matched = sum(1 for i in range(n)
+                      if popcount(int(sh[i], 16) ^ int(lh[pos + i], 16)) <= per_frame) / n
+    if matched < min_match_ratio:
+        return None
+
     coverage = n / m if m else 0.0
     return {"pos": pos, "start": lt[pos] if pos < len(lt) else 0.0,
-            "coverage": coverage, "mean": mean}
+            "coverage": coverage, "mean": mean, "matched": matched}
 
 
 def scan_similar_videos(
@@ -954,11 +1175,26 @@ def scan_similar_videos(
         if i % 2000 == 0:
             emit(f"正在比对… {i:,}/{len(same_pairs) + len(cont_pairs):,}")
 
+    # 一个合集通常要和多个片段比对，把指纹预先转成 uint64 数组缓存起来，
+    # 省掉每个配对都重新解析一遍十六进制字符串的开销（原先是纯浪费的重复劳动）。
+    u64_cache: dict = {}
+
+    def u64_of(path, entry):
+        if _np is None:
+            return None
+        arr = u64_cache.get(path)
+        if arr is None:
+            arr = _u64_array(entry["hash"])
+            u64_cache[path] = arr
+        return arr
+
     for j, (short, long) in enumerate(cont_pairs, 1):
         if stopped():
             return []
         ps, pl = short[0][0], long[0][0]
-        hit = find_containment(short[1], long[1], threshold)
+        hit = find_containment(short[1], long[1], threshold,
+                               short_arr=u64_of(ps, short[1]),
+                               long_arr=u64_of(pl, long[1]))
         if hit:
             contains[(ps, pl)] = hit
             union(ps, pl)
@@ -999,7 +1235,9 @@ def scan_similar_videos(
                 "sim": (sum(sims) / len(sims) * 100.0) if sims else None,
                 "relation": relation,
             })
-        rows.sort(key=lambda r: r["size"], reverse=True)
+        # 二级键用路径：体积完全相同的文件（例如逐字节副本）原先靠抽帧线程的
+        # 完成顺序决定先后，每次运行结果都可能不同。加路径后组内顺序可复现。
+        rows.sort(key=lambda r: (-r["size"], r["path"]))
         # 组内成对相似度保留为“边”列表：删除某个文件后重算组统计只需筛边，
         # 不必重新解码抽帧（这就是删一个文件不用再“读取很久”的关键）
         edges: list[list] = []
@@ -1023,7 +1261,8 @@ def scan_similar_videos(
                          if k[0] in members or k[1] in members},
             "edges": edges,
         })
-    out.sort(key=lambda g: max(r["size"] for r in g["items"]), reverse=True)
+    out.sort(key=lambda g: (-max(r["size"] for r in g["items"]),
+                            min(r["path"] for r in g["items"])))
     return out
 
 
@@ -1128,7 +1367,7 @@ def prune_result(res: "ScanResult", removed: set) -> "ScanResult":
                 r["sim"] = (sum(touched_edges) / len(touched_edges) * 100.0) \
                     if touched_edges else r.get("sim")
                 rows.append(r)
-            rows.sort(key=lambda x: x["size"], reverse=True)
+            rows.sort(key=lambda x: (-x["size"], x["path"]))
             sims = [e[2] for e in sub_edges]
             new_groups.append({
                 "items": rows,
@@ -1138,7 +1377,8 @@ def prune_result(res: "ScanResult", removed: set) -> "ScanResult":
                 "contains": sub_contains,
                 "edges": sub_edges,
             })
-    new_groups.sort(key=lambda g: max(r["size"] for r in g["items"]), reverse=True)
+    new_groups.sort(key=lambda g: (-max(r["size"] for r in g["items"]),
+                                   min(r["path"] for r in g["items"])))
     res.video_groups = new_groups
     return res
 
@@ -1356,6 +1596,7 @@ class App:
         self.menu_item = None
         self.result: ScanResult | None = None
         self.group_meta: dict[str, tuple[str, int]] = {}   # tree item -> (类型, 组号)
+        self._lazy_nodes: dict = {}      # 懒加载：组节点 -> 「插入该组文件行」的函数
 
         self.folder_var = tk.StringVar()
         self.mode_var = tk.StringVar(value="content")
@@ -1515,6 +1756,7 @@ class App:
 
         self.tree.bind("<Double-1>", self.on_double_click)
         self.tree.bind("<Button-3>", self.on_right_click)
+        self.tree.bind("<<TreeviewOpen>>", self._on_tree_open)   # 懒加载的触发点
 
         self.menu = tk.Menu(self.root, tearoff=0)
         self.menu.add_command(label="打开文件", command=self.menu_open)
@@ -1696,16 +1938,23 @@ class App:
     # ---------------- 结果展示 ----------------
     def _sorted_groups(self, groups):
         desc = self.sort_var.get().startswith("大小降序")
-        return sorted(groups, key=lambda g: max(sz for _, sz, _ in g), reverse=desc)
+        sign = -1 if desc else 1      # 二级键用组内最小路径，让等大组之间也可复现
+        return sorted(groups, key=lambda g: (sign * max(sz for _, sz, _ in g),
+                                             min(f[0] for f in g)))
 
     def render(self) -> None:
         self.tree.delete(*self.tree.get_children())
         self.group_meta.clear()
+        self._lazy_nodes.clear()
         res = self.result
         if res is None:
             return
         desc = self.sort_var.get().startswith("大小降序")
-        show_all = (len(res.content_groups) + len(res.name_groups) + len(res.video_groups)) <= 40
+        # 组数不多时照旧全展开（好看）；组数多则改为折叠 + 展开才加载文件行，
+        # 否则一次性插上万行会卡住主线程好几秒。
+        lazy = (len(res.content_groups) + len(res.name_groups)
+                + len(res.video_groups)) > LAZY_GROUP_LIMIT
+        show_all = not lazy
 
         if res.content_groups:
             total = sum(sz for g in res.content_groups for _, sz, _ in g)
@@ -1715,7 +1964,7 @@ class App:
                 values=("", "", "", ""), open=show_all, tags=("section",),
             )
             for i, group in enumerate(self._sorted_groups(res.content_groups), 1):
-                self._insert_group(sec, "内容重复", i, group, desc)
+                self._insert_group(sec, "内容重复", i, group, desc, lazy=lazy)
 
         if res.name_groups:
             sec = self.tree.insert(
@@ -1723,7 +1972,7 @@ class App:
                 values=("", "", "", ""), open=show_all, tags=("section",),
             )
             for i, group in enumerate(self._sorted_groups(res.name_groups), 1):
-                self._insert_group(sec, "同名", i, group, desc, check_identical=True)
+                self._insert_group(sec, "同名", i, group, desc, check_identical=True, lazy=lazy)
 
         if res.video_groups:
             videos = sum(len(g["items"]) for g in res.video_groups)
@@ -1735,10 +1984,15 @@ class App:
             groups = sorted(res.video_groups, key=lambda g: max(r["size"] for r in g["items"]),
                             reverse=desc)
             for i, group in enumerate(groups, 1):
-                self._insert_video_group(sec, i, group)
+                self._insert_video_group(sec, i, group, lazy=lazy)
+        if lazy:
+            self.status_var.set("结果组数较多，已折叠显示；点开某组才会加载其中的文件行"
+                                "（导出报告不受影响，始终完整）")
 
-    def _insert_group(self, parent, kind, index, group, desc, check_identical=False):
-        items = sorted(group, key=lambda f: f[1], reverse=desc)
+    def _insert_group(self, parent, kind, index, group, desc, check_identical=False,
+                      lazy=False):
+        sign = -1 if desc else 1      # 二级键用路径，保证等大文件的顺序可复现
+        items = sorted(group, key=lambda f: (sign * f[1], f[0]))
         total = sum(sz for _, sz, _ in items)
         note = ""
         if check_identical:
@@ -1751,18 +2005,25 @@ class App:
         node = self.tree.insert(
             parent, "end", text=title,
             values=(human_size(total), f"{total:,}", "", ""),
-            open=True, tags=("group",),
+            open=not lazy, tags=("group",),
         )
         self.group_meta[node] = (kind, index)
-        for n, (path, size, name) in enumerate(items):
-            child = self.tree.insert(
-                node, "end", text=name,
-                values=(human_size(size), f"{size:,}", "", path),
-                tags=("file" if n % 2 == 0 else "file_alt",),
-            )
-            self.group_meta[child] = (kind, index, path)
 
-    def _insert_video_group(self, parent, index, group):
+        def fill():
+            for n, (path, size, name) in enumerate(items):
+                child = self.tree.insert(
+                    node, "end", text=name,
+                    values=(human_size(size), f"{size:,}", "", path),
+                    tags=("file" if n % 2 == 0 else "file_alt",),
+                )
+                self.group_meta[child] = (kind, index, path)
+
+        if lazy:
+            self._lazy_nodes[node] = fill      # 等用户展开这一组时再插
+        else:
+            fill()
+
+    def _insert_video_group(self, parent, index, group, lazy=False):
         """相似视频分组：组标题给时长/相似度/类型，文件行给分辨率/时长/相似度/关系/包含位置"""
         items = group["items"]
         biggest = items[0]
@@ -1777,7 +2038,7 @@ class App:
             parent, "end", text=title,
             values=(human_size(sum(r["size"] for r in items)),
                     f"{sum(r['size'] for r in items):,}", "", ""),
-            open=True, tags=("group",),
+            open=not lazy, tags=("group",),
         )
         self.group_meta[node] = ("相似视频", index)
 
@@ -1793,34 +2054,55 @@ class App:
                     return f"⊂ 在「{host or pl}」第 {mmss(hit['start'])} 处" if host else None
             return None
 
-        for n, row in enumerate(items):
-            sim = f"相似度 {row['sim']:.1f}%" if row["sim"] is not None else "相似度 —"
-            relation = row.get("relation", "same")
-            mark = ""
-            if relation == "container":
-                mark = "【合集】"
-            elif relation == "contained":
-                mark = "【片段】"
-            elif row is biggest:
-                mark = "（体积最大，建议保留）"
-            loc = location_of(row["path"])
-            info = f"{row['w']}×{row['h']}　{mmss(row['dur'])}　{sim}{mark}"
-            if loc:
-                info += f"　{loc}"
-            child = self.tree.insert(
-                node, "end", text=row["name"],
-                values=(human_size(row["size"]), f"{row['size']:,}", info, row["path"]),
-                tags=("file" if n % 2 == 0 else "file_alt",),
-            )
-            self.group_meta[child] = ("相似视频", index, row["path"])
+        def fill():
+            for n, row in enumerate(items):
+                sim = f"相似度 {row['sim']:.1f}%" if row["sim"] is not None else "相似度 —"
+                relation = row.get("relation", "same")
+                mark = ""
+                if relation == "container":
+                    mark = "【合集】"
+                elif relation == "contained":
+                    mark = "【片段】"
+                elif row is biggest:
+                    mark = "（体积最大，建议保留）"
+                loc = location_of(row["path"])
+                info = f"{row['w']}×{row['h']}　{mmss(row['dur'])}　{sim}{mark}"
+                if loc:
+                    info += f"　{loc}"
+                child = self.tree.insert(
+                    node, "end", text=row["name"],
+                    values=(human_size(row["size"]), f"{row['size']:,}", info, row["path"]),
+                    tags=("file" if n % 2 == 0 else "file_alt",),
+                )
+                self.group_meta[child] = ("相似视频", index, row["path"])
+
+        if lazy:
+            self._lazy_nodes[node] = fill      # 等用户展开这一组时再插
+        else:
+            fill()
 
     # ---------------- 交互 ----------------
+    def _on_tree_open(self, _event=None) -> None:
+        """懒加载：用户展开某一组时，才把这一组的文件行插进去"""
+        node = self.tree.focus()
+        if not node:
+            return
+        fill = self._lazy_nodes.pop(node, None)
+        if fill is not None:
+            fill()
+
     def _paths_of(self, item) -> list[str]:
         meta = self.group_meta.get(item)
         if meta is None:
             return []
         if len(meta) == 3:
             return [meta[2]]
+        # 组节点：懒加载时子行还没插进来，这里先补插再遍历——
+        # 右键「复制整组路径」/「删除整组」必须拿到完整列表，
+        # 不能因为用户没展开过就拿不到路径。
+        fill = self._lazy_nodes.pop(item, None)
+        if fill is not None:
+            fill()
         paths = []
         for child in self.tree.get_children(item):
             paths.extend(self._paths_of(child))
@@ -1894,33 +2176,21 @@ class App:
         for p in paths:
             try:
                 if sys.platform == "win32":
-                    import ctypes
-                    from ctypes import wintypes
-
-                    class SHFILEOPSTRUCTW(ctypes.Structure):
-                        _fields_ = [
-                            ("hwnd", wintypes.HWND),
-                            ("wFunc", wintypes.UINT),
-                            ("pFrom", wintypes.LPCWSTR),
-                            ("pTo", wintypes.LPCWSTR),
-                            ("fFlags", ctypes.c_ushort),
-                            ("fAnyOperationsAborted", wintypes.BOOL),
-                            ("hNameMappings", ctypes.c_void_p),
-                            ("lpszProgressTitle", wintypes.LPCWSTR),
-                        ]
-
-                    op = SHFILEOPSTRUCTW()
-                    op.wFunc = 3  # FO_DELETE
-                    op.pFrom = p + "\0\0"
-                    op.fFlags = 0x0040 | 0x0010 | 0x0004  # 回收站 + 不弹确认 + 不弹错误框
-                    ctypes.windll.shell32.SHFileOperationW(ctypes.byref(op))
+                    # 成败不看返回码（见 recycle_delete 的说明），统一由下面的
+                    # os.path.exists 复核——文件还在才算没删掉。
+                    recycle_delete(p)
                 else:
                     os.remove(p)
             except Exception:
                 failed.append(p)
         remaining = [p for p in paths if os.path.exists(p)]
-        if remaining:
-            messagebox.showwarning(APP_TITLE, f"有 {len(remaining)} 个文件未能删除。")
+        if remaining or failed:
+            detail = []
+            if remaining:
+                detail.append(f"{len(remaining)} 个文件删除后仍存在")
+            if failed:
+                detail.append(f"{len(failed)} 个文件在删除时出错")
+            messagebox.showwarning(APP_TITLE, "、".join(detail) + "。")
         deleted = set(paths) - set(remaining)
         if not deleted:
             return
@@ -1952,11 +2222,13 @@ class App:
         res = self.result
         for kind, groups in (("内容重复", res.content_groups), ("同名", res.name_groups)):
             for i, group in enumerate(self._sorted_groups(groups), 1):
-                for path, size, name in sorted(group, key=lambda f: f[1], reverse=True):
+                for path, size, name in sorted(group, key=lambda f: (-f[1], f[0])):
                     rows.append((kind, i, name, human_size(size), size, "", path))
         desc = self.sort_var.get().startswith("大小降序")
+        vsign = -1 if desc else 1
         vgroups = sorted(res.video_groups,
-                         key=lambda g: max(r["size"] for r in g["items"]), reverse=desc)
+                         key=lambda g: (vsign * max(r["size"] for r in g["items"]),
+                                        min(r["path"] for r in g["items"])))
         for i, group in enumerate(vgroups, 1):
             contains = group.get("contains", {})
             for row in group["items"]:
@@ -2046,14 +2318,18 @@ def selftest(folder: str) -> int:
                       status=lambda msg: print("  ·", msg))
     print(f"扫描文件数: {res.scanned}  用时 {res.seconds:.2f}s")
     print(f"内容重复组: {len(res.content_groups)}   可清理: {human_size(res.wasted_bytes)}")
-    for i, group in enumerate(sorted(res.content_groups, key=lambda g: max(s for _, s, _ in g), reverse=True), 1):
+    for i, group in enumerate(sorted(res.content_groups,
+                                     key=lambda g: (-max(s for _, s, _ in g),
+                                                    min(f[0] for f in g))), 1):
         print(f"  [重复] 第 {i} 组，{len(group)} 个文件")
-        for path, size, _n in sorted(group, key=lambda f: f[1], reverse=True):
+        for path, size, _n in sorted(group, key=lambda f: (-f[1], f[0])):
             print(f"      {human_size(size):>10}  {path}")
     print(f"同名组: {len(res.name_groups)}")
-    for i, group in enumerate(sorted(res.name_groups, key=lambda g: max(s for _, s, _ in g), reverse=True), 1):
+    for i, group in enumerate(sorted(res.name_groups,
+                                     key=lambda g: (-max(s for _, s, _ in g),
+                                                    min(f[0] for f in g))), 1):
         print(f"  [同名] 第 {i} 组，{len(group)} 个文件")
-        for path, size, _n in sorted(group, key=lambda f: f[1], reverse=True):
+        for path, size, _n in sorted(group, key=lambda f: (-f[1], f[0])):
             print(f"      {human_size(size):>10}  {path}")
     if res.video_groups:
         print(f"相似/合集视频组: {len(res.video_groups)}")
@@ -2069,7 +2345,9 @@ def selftest(folder: str) -> int:
                       f"{mmss(row['dur'])}  相似度 {sim:>6}{rel}  {row['path']}")
             for (ps, pl), hit in group.get("contains", {}).items():
                 print(f"      ↳ 「{os.path.basename(ps)}」在「{os.path.basename(pl)}」"
-                      f"第 {mmss(hit['start'])} 处（覆盖 {hit['coverage']*100:.0f}%）")
+                      f"第 {mmss(hit['start'])} 处"
+                      f"（占合集 {hit['coverage']*100:.0f}%，"
+                      f"匹配帧 {hit.get('matched', 0.0)*100:.0f}%）")
     elif res.video_note:
         print(f"相似视频: {res.video_note}")
     if res.errors:
