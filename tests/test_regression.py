@@ -379,7 +379,9 @@ class CacheHitCountTest(unittest.TestCase):
         files = scan_files(FIX_DENSE)
         n_videos = sum(1 for _p, sz, name in files
                        if sz >= 1024 and os.path.splitext(name)[1].lower() in m.VIDEO_EXTS)
-        cache_path = os.path.join(temp_dir(), "cache.json")
+        d = temp_dir()
+        self.addCleanup(rm_rf, d)
+        cache_path = os.path.join(d, "cache.json")
 
         def run(mode):
             stats: dict = {}
