@@ -862,10 +862,15 @@ def probe_video_dense(cv2, path: str, interval: float = 2.0,
         cap.release()
 
 
-def _slide_best(a, b, threshold, chunk=16):
+def _slide_best(a, b, threshold, min_match_ratio: float = 0.85, chunk=16):
     """滑动窗口比对：短视频指纹 b 在长视频指纹 a 上的最佳匹配起点。
 
-    返回 (pos, mean) 或 None（没有任何起点满足 mean ≤ threshold）。
+    返回 (pos, mean) 或 None（没有任何起点同时满足「平均距离 ≤ threshold」与
+    「单帧距离 ≤ threshold×2 的帧占比 ≥ min_match_ratio」）。
+
+    两道关必须在**同一批候选窗口**上一起判定，而不是先按平均距离挑出唯一一个窗口
+    再看覆盖率：后者会在「平均最小但覆盖率不达标」的窗口上直接放弃，漏掉旁边那个
+    完全合格的窗口（构造用例见 tests/test_regression.py 的 ContainmentGateTest）。
 
     用 early-abandoning **无损**剪枝：把 n 帧切成小块累加距离，一旦某个起点的累计
     距离已经大到「即便剩下所有帧都完全匹配（距离 0）」，平均距离也超过 threshold，
@@ -878,7 +883,9 @@ def _slide_best(a, b, threshold, chunk=16):
     n, m = int(len(b)), int(len(a))
     total = m - n + 1
     limit = threshold * n               # 存活条件：cum / n ≤ threshold
+    per_frame = threshold * 2.0         # 单帧容差：比平均阈值宽松一倍
     cum = _np.zeros(total, dtype=_np.int64)
+    good = _np.zeros(total, dtype=_np.int64)    # 每个起点「单帧达标」的帧数
     alive = _np.ones(total, dtype=bool)
     win = _sliding_window(a, n)
     start = 0
@@ -889,11 +896,14 @@ def _slide_best(a, b, threshold, chunk=16):
         stop = min(start + chunk, n)
         # dtype=int64 是必需的：bitwise_count 返回 uint8，直接 sum 得到 uint64，
         # 再累加进 int64 会被提升成 float64，整数距离就丢精度了。
-        cum[idx] += _popcounts(win[idx, start:stop] ^ b[start:stop]).sum(axis=1,
-                                                                        dtype=_np.int64)
+        d = _popcounts(win[idx, start:stop] ^ b[start:stop])
+        cum[idx] += d.sum(axis=1, dtype=_np.int64)
+        # 顺手把「单帧达标」的帧数也累计下来：每帧只多一次比较 + 一次求和，
+        # 换来的是覆盖率与平均距离看同一批窗口（见上面的说明）。
+        good[idx] += (d <= per_frame).sum(axis=1, dtype=_np.int64)
         alive[idx] = cum[idx] <= limit
         start = stop
-    idx = _np.flatnonzero(alive)
+    idx = _np.flatnonzero(alive & (good >= min_match_ratio * n))
     if idx.size == 0:
         return None
     means = cum[idx] / n
@@ -913,7 +923,8 @@ def find_containment(short_entry: dict, long_entry: dict, threshold: float,
     判定有两道关，都通过才算「长视频包含了短视频」：
       1. 存在一段连续窗口，其平均汉明距离 ≤ threshold；
       2. 该窗口内单帧距离 ≤ threshold×2 的帧占比 ≥ min_match_ratio（默认 85%）。
-    第 2 关挡的是「少数极端帧被平均值抹平」这类误报。
+    第 2 关挡的是「少数极端帧被平均值抹平」这类误报。两道关在同一批候选窗口上
+    一起判定，取「两道关都过」的窗口里平均距离最小的那个（见 _slide_best）。
     coverage = 短视频帧数 / 长视频帧数，仅供展示「片段占合集多大」，不参与判定。
 
     short_arr / long_arr：预先转好的 uint64 指纹数组。一个合集往往要跟多个片段比，
@@ -926,47 +937,42 @@ def find_containment(short_entry: dict, long_entry: dict, threshold: float,
     if n < 2 or m < 2 or n > m:
         return None
 
-    # 逐起点滑动：短视频第 i 帧对齐长视频第 pos+i 帧，算整段平均距离
+    per_frame = threshold * 2.0
+
+    # 逐起点滑动：短视频第 i 帧对齐长视频第 pos+i 帧。
+    # 两道关（平均距离 ≤ threshold、单帧达标帧占比 ≥ min_match_ratio）必须在同一批
+    # 候选窗口上一起判定：若先按「平均距离最小」挑出唯一一个窗口再看覆盖率，那个窗口
+    # 恰好不达标时就会直接返回 None，而旁边明明有完全合格的窗口 → 漏检（构造用例见
+    # tests/test_regression.py 的 ContainmentGateTest）。
     if _np is not None:
         # 向量化 + 无损剪枝（见 _slide_best）。实测比逐起点纯 Python 循环快 47~61 倍，
         # 剪枝再省一半以上，且不会漏检。
-        # 取全局最小（argmin），比原来的「遇到足够好就提前退出」定位更准：
-        # 原写法会停在第一处 ≤threshold×0.3 的起点，不一定是最佳位置。
+        # 在「两道关都过」的窗口里取平均距离最小的那个，比原来的「遇到足够好就提前退出」
+        # 定位更准：原写法会停在第一处 ≤threshold×0.3 的起点，不一定是最佳位置。
         a = long_arr if long_arr is not None else _u64_array(lh)
         b = short_arr if short_arr is not None else _u64_array(sh)
-        got = _slide_best(a, b, threshold)
+        got = _slide_best(a, b, threshold, min_match_ratio)
         if got is None:
             return None
         pos, mean = got
+        matched = float((_popcounts(a[pos:pos + n] ^ b) <= per_frame).mean())
     else:
+        # 纯 Python 回退（没有 numpy）：同一套判据、同一套取舍，不再用
+        # 「距离已经很好就提前退出」，免得两条路径给出不同的定位。
         best = None
         for pos in range(m - n + 1):
             dists = [popcount(int(sh[i], 16) ^ int(lh[pos + i], 16)) for i in range(n)]
             mean = sum(dists) / n
+            if mean > threshold:
+                continue
+            matched = sum(1 for d in dists if d <= per_frame) / n
+            if matched < min_match_ratio:
+                continue
             if best is None or mean < best[1]:
-                best = (pos, mean)
-            # 提前退出：距离已经很理想就不必再找更好的起点
-            if mean <= threshold * 0.3:
-                break
+                best = (pos, mean, matched)
         if best is None:
             return None
-        pos, mean = best
-    if mean > threshold:
-        return None
-
-    # 覆盖率判定：只看平均距离会被「少数极端帧被平均抹平」骗过去——
-    # 例如 100 帧里 30 帧完全不同（距离 32）、其余完全一致，平均只有 9.6，
-    # 平均判定照样通过，但这显然不是「合集收录了这个片段」。
-    # 所以额外要求：单帧距离落在容差内的帧占比 ≥ min_match_ratio（默认 85%）。
-    # 单帧容差比平均阈值宽松一倍：允许个别帧因转场/黑场而偏离。
-    per_frame = threshold * 2.0
-    if _np is not None:
-        matched = float((_popcounts(a[pos:pos + n] ^ b) <= per_frame).mean())
-    else:
-        matched = sum(1 for i in range(n)
-                      if popcount(int(sh[i], 16) ^ int(lh[pos + i], 16)) <= per_frame) / n
-    if matched < min_match_ratio:
-        return None
+        pos, mean, matched = best
 
     coverage = n / m if m else 0.0
     return {"pos": pos, "start": lt[pos] if pos < len(lt) else 0.0,
@@ -1114,7 +1120,7 @@ def scan_similar_videos(
     if len(entries) < 2:
         return []
 
-    items = sorted(entries.values(), key=lambda x: x[1]["dur"] or 0)
+    items = sorted(entries.values(), key=lambda x: (x[1]["dur"] or 0, x[0][0]))
     known = [x for x in items if x[1]["dur"]]
     unknown = [x for x in items if not x[1]["dur"]]
 
@@ -1416,11 +1422,25 @@ def scan_folder(
     dirs = 0
     seen = 0
     stack = [root]
+    # 已扫描过的「真实目录」。Windows 的目录联接（junction，mklink /J）既不是符号链接
+    # （is_symlink() 返回 False），用 is_dir(follow_symlinks=False) 也拦不住，指向祖先
+    # 目录时会让同一批文件被枚举几十遍——直接表现为「同一个文件成了 N 个重复文件」，
+    # 「可清理空间」随之虚高（实测：2 个真实文件 + 1 个自指 junction → 枚举出 44 个）。
+    # 这里按真实路径去重：只跳过「内容已经扫过」的目录；指向扫描根之外的 junction 其
+    # 真实目录从未扫过，照常下钻 —— 所以不会漏掉任何一个真实目录里的文件。
+    seen_dirs: set[str] = set()
     while stack:
         if stopped():
             result.stopped = True
             return result
         dirpath = stack.pop()
+        try:
+            real_dir = os.path.normcase(os.path.realpath(dirpath))
+        except OSError:
+            real_dir = os.path.normcase(os.path.abspath(dirpath))
+        if real_dir in seen_dirs:
+            continue
+        seen_dirs.add(real_dir)
         dirs += 1
         try:
             with os.scandir(dirpath) as it:

@@ -24,6 +24,9 @@ env/
 # 运行产物
 # ---------------------------------------------------------------
 similar_video_cache.json
+similar_video_cache.json.tmp
 *.log
 launch_log.txt
 __*.tmp__
+.testtmp/
+__pycache__/
