@@ -1,19 +1,22 @@
 # -*- coding: utf-8 -*-
 """
-重复文件 / 同名文件查找工具
+视频重复对比工具 v0.2.0
 =====================================
-功能：
-  1. 选择一个文件夹（可选是否包含子文件夹）
-  2. 查找「内容完全相同的重复文件」和/或「文件名相同的文件」
-  3. 可选「相似视频」检测：抽帧算感知哈希，找出同一视频的不同版本
-     （例如 1080p 与 720p、不同码率、改过名字的同一个视频）
-  4. 结果按文件大小排列（组间、组内都按大小排序）
-  5. 每个文件都标出完整路径和文件大小（可读大小 + 字节数）
-  6. 可导出 CSV / TXT 报告，可双击打开文件或所在文件夹
+功能（0.2.0 起整合为「两大功能」，按成本从低到高依次执行）：
+  1. 通用查重：内容完全相同的重复文件（所有类型，BLAKE2b 逐字节校验）
+  2. 功能一 · 元数据三同：先遍历一遍「文件名 + 大小 + 时长」，只读视频容器
+     信息、不解码画面，秒级出结果并**先行显示**；组内自动做哈希校验，给出
+     「逐字节相同 / 内容不同（不同版本）/ 未校验内容」三档结论
+  3. 功能二 · 视频内容对比：抽帧算感知哈希（pHash），一次扫描同时给两类结论：
+     ① 相同视频的不同版本（1080p/720p、换码率、改名字）
+     ② 超长合集里收录了哪些小视频，定位到第几分几秒（可选项，较慢）
+
+  结果按文件大小排列，标出完整路径与大小，可导出 CSV / TXT 报告，
+  也可双击打开文件或所在文件夹；删除后结果就地更新，不重新解码。
 
 运行环境：
-  - 查重 / 查同名：Python 3.8+ 标准库即可
-  - 相似视频检测：需要 OpenCV（import cv2，含 img_hash），没有则该项自动禁用
+  - 通用查重：Python 3.8+ 标准库即可
+  - 功能一 / 功能二：需要 OpenCV（import cv2），没有则这两项自动禁用
 """
 
 from __future__ import annotations
@@ -52,7 +55,8 @@ if sys.platform == "win32":  # 让窗口在高分屏上不发虚
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
-APP_TITLE = "重复文件 / 同名文件查找工具"
+APP_TITLE = "视频重复对比工具 v0.2.0"
+APP_VERSION = "0.2.0"
 CHUNK_SIZE = 4 * 1024 * 1024        # 哈希读取块加大到 4MB：大文件少 4 倍系统调用，磁盘更友好
 HEAD_LIMIT = 128 * 1024             # 第一轮只读文件头 128KB 做快速比对
 UNITS = ["B", "KB", "MB", "GB", "TB", "PB"]
@@ -271,7 +275,7 @@ VIDEO_EXTS = {
     ".mp4", ".mkv", ".avi", ".mov", ".wmv", ".flv", ".m4v", ".ts", ".m2ts", ".mts",
     ".webm", ".mpg", ".mpeg", ".rmvb", ".rm", ".3gp", ".vob", ".f4v", ".asf", ".ogv",
 }
-DEFAULT_FRAMES = 12          # 每个视频抽多少帧
+DEFAULT_FRAMES = 12          # 整片比对每个视频抽多少帧
 DEFAULT_DIST = 10.0          # 平均汉明距离上限（0~64，越小越严格）
 DEFAULT_DURATION_TOL = 0.10  # 时长容差，超过就不必比对
 DEFAULT_MIN_SECONDS = 3.0    # 跳过太短的片段
@@ -288,6 +292,10 @@ DENSE_MAX_FRAMES = 2000      # 密集模式单个视频的指纹上限（超长�
 #     缓存键也按管线分开，避免混用导致漏检）。
 # v5：缓存键把 hash_size / max_frames 也带上，mtime 改用纳秒（同一秒内改写不再复用
 #     旧指纹）。键格式一变，旧条目自然失效，不需要用户手工清缓存。
+# v6：新增「元数据条目」（功能一只读容器信息，条目形状是 {dur,w,h,fps,codec}，
+#     没有 hash）。读写都用 meta: 前缀的独立键 + 独立的命中函数，与指纹条目
+#     互不污染，所以旧指纹缓存继续有效，CACHE_VERSION 不必递增。
+META_VERSION = 1                 # 元数据读取方式变更时递增（与指纹缓存互不影响）
 
 # ffmpeg 解码管线（可选）：存在 ffmpeg.exe 时，抽帧改走「顺序解码+按间隔抽帧」。
 # 实测（90s 1080p，每 2 秒抽 1 帧）：cv2 逐帧 seek ≈2.9s 且全程占满 CPU；
@@ -565,6 +573,21 @@ def _cache_hit(cache: dict | None, key):
     return None
 
 
+def _meta_hit(cache: dict | None, key):
+    """元数据缓存命中：只有容器信息（dur/w/h/fps/codec）、没有指纹的条目。
+
+    与 _cache_hit 分开是因为二者条目形状不同：指纹条目必须有 hash 列表，
+    元数据条目没有——混用会互相误判成脏数据。版本号也用独立的 META_VERSION：
+    元数据读取方式变了不该让几十 MB 的指纹缓存一起作废。"""
+    if cache is None or not key or key not in cache:
+        return None
+    entry = cache[key]
+    if (entry.get("dur") and not entry.get("hash")
+            and entry.get("mv") == META_VERSION):
+        return entry
+    return None
+
+
 def probe_video(cv2, path: str, frame_count: int, cache: dict | None = None,
                 hash_size: int = HASH_SIZE, stop: threading.Event | None = None,
                 hits: set | None = None):
@@ -743,6 +766,38 @@ def ff_read_meta(cv2, path: str):
 
 
 HEAVY_CODECS = {"hevc", "h265", "av01", "av1", "vp09", "vp9"}
+
+
+def read_video_meta(path: str, cv2=None, cache: dict | None = None,
+                    stop: threading.Event | None = None,
+                    hits: set | None = None) -> dict | None:
+    """功能一专用：只读视频容器的时长/分辨率/编码，**不解码任何画面**（约 15ms/个）。
+
+    返回 {"dur","w","h","fps","codec"}；不是视频或容器读不出返回 None。
+    结果写进独立的 meta: 缓存（见 _meta_hit）：同一批素材反复扫描时，功能一
+    几乎不再产生打开容器的开销，只有第一次需要。
+    hits：命中缓存时把键塞进来，供调用方如实统计「真的复用了缓存」。
+    """
+    if cv2 is None:
+        cv2 = load_cv2()
+    if cv2 is None:
+        return None                              # 没有 OpenCV：时长未知，交给调用方降级处理
+    key = video_cache_key(path, cache_tag("meta", 0, 0, 0))
+    hit = _meta_hit(cache, key)
+    if hit is not None:
+        if hits is not None:
+            hits.add(key)
+        if stop is not None and stop.is_set():
+            raise ScanAborted()
+        return {k: hit.get(k) for k in ("dur", "w", "h", "fps", "codec")}
+    meta = ff_read_meta(cv2, path)
+    if meta is None:
+        return None
+    if cache is not None and key:
+        entry = dict(meta)
+        entry["mv"] = META_VERSION               # 元数据独立版本号，不与指纹缓存互相作废
+        cache[key] = entry
+    return meta
 
 
 def wants_gpu(mode: str, meta: dict) -> bool:
@@ -971,13 +1026,47 @@ def _slide_best(a, b, threshold, min_match_ratio: float = 0.85, chunk=16):
     return int(idx[k]), float(means[k])
 
 
+def _resample_to_grid(hashes: list, ts: list, interval: float):
+    """把指纹序列按时间轴重采样到 interval 网格上（最近邻取帧，去掉连续重复帧）。
+
+    为什么需要：probe_video_dense 对超长视频会自动放大间隔
+    （eff_interval = max(请求间隔, 时长/DENSE_MAX_FRAMES)），于是「1 小时合集」
+    可能是 3.6 秒 1 帧，而「5 分钟小片段」仍是 2 秒 1 帧。两条网格不对齐时
+    滑窗比对按下标硬对齐，等于拿第 t 秒的帧去比第 t+0.8 秒的帧——位置算不准，
+    严重时整段漏检。重采样到长片网格后再滑窗，下标才真的对应同一个时刻。
+
+    等间隔（两条网格一致）时原样返回，不产生任何改动 → 不影响既有基线结果。
+    """
+    n = len(hashes)
+    if n < 2 or not ts:
+        return hashes, ts, False
+    cur = float(ts[1] - ts[0])
+    if interval <= 0 or abs(cur - interval) < 1e-6:
+        return hashes, ts, False                 # 网格已一致：不动
+    end = float(ts[-1])
+    out_h, out_t = [], []
+    t = 0.0
+    src = 0
+    while t <= end + 1e-9:
+        # ts 递增：单指针前进到「与 t 最近」的下标即可，整趟线性
+        while src + 1 < n and abs(ts[src + 1] - t) <= abs(ts[src] - t):
+            src += 1
+        if not out_t or (out_h[-1] != hashes[src] or t - out_t[-1] >= interval - 1e-9):
+            out_h.append(hashes[src])
+            out_t.append(round(float(ts[src]), 3))   # 保留真实取帧时刻，coverage 才算得对
+        t += interval
+    if len(out_h) < 2:
+        return hashes, ts, False
+    return out_h, out_t, True
+
+
 def find_containment(short_entry: dict, long_entry: dict, threshold: float,
                      min_match_ratio: float = 0.85,
                      short_arr=None, long_arr=None):
     """把短视频的指纹序列在长视频上滑动比对，找「合集包含」的位置。
 
     short_entry / long_entry：probe_video_dense 的结果（带 ts 时间戳）。
-    返回 {"pos": 起始帧下标, "start": 起始秒, "coverage": 片段占合集的长度比例,
+    返回 {"pos": 起始帧下标, "start": 起始秒, "coverage": 片段占合集的时长比例,
           "mean": 平均距离, "matched": 单帧达标的帧占比} 或 None（不构成包含关系）。
 
     判定有两道关，都通过才算「长视频包含了短视频」：
@@ -985,14 +1074,23 @@ def find_containment(short_entry: dict, long_entry: dict, threshold: float,
       2. 该窗口内单帧距离 ≤ threshold×2 的帧占比 ≥ min_match_ratio（默认 85%）。
     第 2 关挡的是「少数极端帧被平均值抹平」这类误报。两道关在同一批候选窗口上
     一起判定，取「两道关都过」的窗口里平均距离最小的那个（见 _slide_best）。
-    coverage = 短视频帧数 / 长视频帧数，仅供展示「片段占合集多大」，不参与判定。
+    coverage = 短视频时长 / 长视频时长，仅供展示「片段占合集多大」，不参与判定。
 
     short_arr / long_arr：预先转好的 uint64 指纹数组。一个合集往往要跟多个片段比，
     传入缓存数组可省掉反复的 int(h,16) 解析（调用方见 scan_similar_videos）。
     不传则内部现场转换。
+
+    网格对齐：两条指纹的实际抽帧间隔可以不同（超长合集会被自动放大间隔），
+    先把短序列重采样到长片网格再滑窗，见 _resample_to_grid。重采样后数组变了，
+    调用方预转换的 short_arr / long_arr 中 short_arr 也要跟着重算（long_arr 不变）。
     """
     sh, lh = short_entry.get("hash", []), long_entry.get("hash", [])
     st, lt = short_entry.get("ts", []), long_entry.get("ts", [])
+    long_interval = float(long_entry.get("interval") or 0) or None
+    if long_interval:
+        sh, st, changed = _resample_to_grid(sh, st, long_interval)
+        if changed:
+            short_arr = None                     # 短指纹已被重采样，缓存数组作废
     n, m = len(sh), len(lh)
     if n < 2 or m < 2 or n > m:
         return None
@@ -1034,7 +1132,11 @@ def find_containment(short_entry: dict, long_entry: dict, threshold: float,
             return None
         pos, mean, matched = best
 
-    coverage = n / m if m else 0.0
+    # coverage 按「时长比」给，而不是帧数比：帧数比在两条网格不同（超长合集被自动
+    # 放大间隔）时会算出误导性数字，时长比不受抽帧间隔影响。
+    ldur = float(long_entry.get("dur") or 0)
+    sdur = float(short_entry.get("dur") or 0) or (float(st[-1] - st[0]) if len(st) > 1 else 0.0)
+    coverage = (sdur / ldur) if ldur > 0 else (n / m if m else 0.0)
     return {"pos": pos, "start": lt[pos] if pos < len(lt) else 0.0,
             "coverage": coverage, "mean": mean, "matched": matched}
 
@@ -1045,7 +1147,7 @@ def scan_similar_videos(
     threshold: float = DEFAULT_DIST,
     duration_tol: float = DEFAULT_DURATION_TOL,
     min_seconds: float = DEFAULT_MIN_SECONDS,
-    dense: bool = False,
+    contain: bool = False,
     dense_interval: float = 2.0,
     status=None,
     stop: threading.Event | None = None,
@@ -1053,20 +1155,21 @@ def scan_similar_videos(
     decode_mode: str = "auto",
     stats: dict | None = None,
 ):
-    """返回分组列表。
+    """返回分组列表（功能二：一次扫描同时给「相同视频」与「合集收录」两类结论）。
 
-    dense=False（整片模式）：按片长比例均匀抽帧，整片对整片比对，
+    contain=False（整片模式）：按片长比例均匀抽帧，整片对整片，
         抓「1080p/720p 换码率」这种同内容不同版本。
-    dense=True（逐帧模式）：按固定间隔 dense_interval 抽帧得到时间轴指纹，
-        既做整片比对，也做「短视频在长视频上滑动比对」的合集包含检测。
+    contain=True（收录模式）：按固定间隔 dense_interval 抽帧得到时间轴指纹，
+        整片比对**照旧全跑**，并额外做「短视频在长视频上滑动比对」的合集包含检测
+        ——勾上它就一次拿到功能二的两类结论，代价是每个视频都要完整过一遍帧。
 
-    decode_mode（仅逐帧/合集模式生效）："auto" 大文件走 ffmpeg 顺序解码、
+    decode_mode（仅收录模式生效）："auto" 大文件走 ffmpeg 顺序解码、
         HEVC/AV1/VP9 重码流交给显卡解码；"gpu" 一律显卡解码（最省 CPU、最慢）；
         "cpu" 一律不用显卡（中小文件也走顺序解码，综合最快）。
         没找到 ffmpeg.exe 时全部退回 OpenCV 逐帧 seek（大文件会明显更占 CPU）。
 
     每组 dict：{"items":[{path,size,name,w,h,dur,frames,sim,relation}...],
-                "dur":..., "avg_sim":..., "kind":"same"|"contains"|"mixed"}
+                "dur":..., "avg_sim":..., "kind":"same"|"contains"}
     relation（每个文件相对组内的关系）："same"=同内容 / "contained"=被包含 /
     "container"=包含别人。
 
@@ -1091,20 +1194,20 @@ def scan_similar_videos(
     cache = load_video_cache(cache_path)
     stat: dict = stats if stats is not None else {}
 
-    # ffmpeg 只在逐帧/合集模式参与（整片模式抽 12 帧用 cv2 seek 就够快）。
+    # ffmpeg 只在收录模式参与（整片模式抽 12 帧用 cv2 seek 就够快）。
     # 关键约束：本批视频必须走同一条管线——两条管线取帧位置不同，pHash 不通用，
     # 混批会在严格阈值下漏检。所以整批一起路由，用「中位数大小」决定：
     #   中位数偏小 → 全部用 OpenCV 就地 seek（省掉每个文件 ~150ms 的起进程开销）；
     #   中位数够大 → 全部交给 ffmpeg 顺序解码（省掉逐帧 seek 反复解 GOP 的 CPU）。
     # 用中位数而不是平均值，避免「一个超大文件把一堆小文件也拖去起进程」。
-    ffexe = find_ffmpeg() if dense else None
+    ffexe = find_ffmpeg() if contain else None
     ff_reason = ""
     if ffexe:
         sizes = sorted(f[1] for f in videos)
         if sizes[len(sizes) // 2] < route_bytes_for(decode_mode):
             ffexe = None
             ff_reason = "本批多为小文件，OpenCV 就地取帧更快"
-    if dense:
+    if contain:
         if ffexe:
             gpu_note = {"auto": "自动：HEVC/AV1/VP9 走显卡",
                         "gpu": "全部走显卡解码",
@@ -1125,7 +1228,7 @@ def scan_similar_videos(
     total = len(videos)
 
     cpu = os.cpu_count() or 2
-    if dense and ffexe:
+    if contain and ffexe:
         # ffmpeg 子进程本身是 IDLE 优先级 + 限 2 线程，再开 3 路足够吃满空闲核心；
         # 开更多只会让切换开销变大，对速度没帮助。
         workers = min(3, cpu)
@@ -1133,7 +1236,7 @@ def scan_similar_videos(
         workers = min(4, cpu) if total <= 300 else 2
 
     def probe(item):
-        if dense:
+        if contain:
             return probe_video_dense(cv2, item[0], interval=dense_interval,
                                      cache=cache, stop=stop, ffexe=ffexe,
                                      mode=decode_mode, hits=hits)
@@ -1196,14 +1299,14 @@ def scan_similar_videos(
 
     # 候选对分两类：
     #  same_pairs  时长接近（容差内）→ 整片对整片
-    #  cont_pairs  一长一短（短 < 长 × (1-容差)）→ 仅 dense 模式做包含比对
+    #  cont_pairs  一长一短（短 < 长 × (1-容差)）→ 仅收录模式做包含比对
     same_pairs, cont_pairs = [], []
     for i, a in enumerate(known):
         for b in known[i + 1:]:
             if b[1]["dur"] - a[1]["dur"] > max(duration_tol * b[1]["dur"], 1.0):
                 break
             same_pairs.append((a, b))
-    if dense:
+    if contain:
         # 时长相差明显的一对，短的尝试在长的里面找位置
         for a in known:
             for b in known:
@@ -1350,15 +1453,18 @@ class ScanResult:
         self.files: list[tuple[str, int, str]] = []          # (完整路径, 字节, 文件名)
         self.content_groups: list[list[tuple[str, int, str]]] = []
         self.name_groups: list[list[tuple[str, int, str]]] = []
+        self.meta_groups: list[dict] = []      # 功能一：同名+同大小+同时长 三同分组
         self.video_groups: list[dict] = []                    # 相似视频分组
         self.video_note = ""                                  # 相似视频相关的提示/错误
         self.video_stats: dict = {}                           # 抽帧实况（命中缓存数、无法解码的文件）
         self.hash_map: dict[str, str] = {}                    # 路径 -> 内容哈希
         self.inode_map: dict[str, tuple] = {}                 # 硬链接文件 -> (st_dev, st_ino)
+        self.meta_map: dict[str, dict] = {}                   # 路径 -> 视频容器元信息（功能一）
         self.errors: list[str] = []
         self.scanned = 0
         self.seconds = 0.0
         self.stopped = False
+        self.phase = ""                                       # 最后完成的阶段（分段显示用）
 
     @property
     def wasted_bytes(self) -> int:
@@ -1373,6 +1479,32 @@ class ScanResult:
                            reverse=True)
             total += sum(sizes[1:])
         return total
+
+
+def snapshot_result(res: "ScanResult") -> "ScanResult":
+    """给「功能一先显示」用的浅拷贝快照。
+
+    必须是拷贝：后台线程接下来还会往 content_groups / video_groups 里原地 append，
+    界面直接读同一批列表会在渲染途中看到半截数据（Tk 主线程与 worker 的数据竞争）。
+    列表整体复制一次（元素是不可变的元组/字典引用，够用），字典同理。
+    """
+    snap = ScanResult()
+    snap.files = list(res.files)
+    snap.content_groups = [list(g) for g in res.content_groups]
+    snap.name_groups = [list(g) for g in res.name_groups]
+    snap.meta_groups = [dict(g) for g in res.meta_groups]
+    snap.video_groups = [dict(g) for g in res.video_groups]
+    snap.video_note = res.video_note
+    snap.video_stats = dict(res.video_stats)
+    snap.hash_map = dict(res.hash_map)
+    snap.inode_map = dict(res.inode_map)
+    snap.meta_map = dict(res.meta_map)
+    snap.errors = list(res.errors)
+    snap.scanned = res.scanned
+    snap.seconds = res.seconds
+    snap.stopped = res.stopped
+    snap.phase = res.phase
+    return snap
 
 
 def prune_result(res: "ScanResult", removed: set) -> "ScanResult":
@@ -1398,6 +1530,28 @@ def prune_result(res: "ScanResult", removed: set) -> "ScanResult":
     res.name_groups = [g for g in
                        ([f for f in g if f[0] not in removed] for g in res.name_groups)
                        if len(g) >= 2]
+
+    # ---------- 功能一（三同）：筛成员；剩余 ≥3 个时按剩余哈希重算结论 ----------
+    new_meta = []
+    for g in res.meta_groups:
+        paths = [p for p in g["paths"] if p not in removed]
+        if len(paths) < 2:
+            continue
+        g2 = dict(g)
+        g2["paths"] = paths
+        if g["verified"] != "unchecked":
+            digs = {res.hash_map.get(p) for p in paths}
+            if None in digs:
+                # 哈希结果被删掉了（不该发生），宁可退回「未校验」也不要给出错结论
+                g2["verified"] = "unchecked"
+            else:
+                # 按剩余成员如实重算：原来「全同」删一个仍全同；
+                # 原来「不同」删掉唯一的异类后，剩下的可能恰好相同。
+                g2["verified"] = "identical" if len(digs) == 1 else "different"
+        new_meta.append(g2)
+    res.meta_groups = new_meta
+    for p in list(removed):
+        res.meta_map.pop(p, None)
 
     # ---------- 相似视频：筛成员 + 筛边，必要时按剩余边重连子组 ----------
     # 删掉的文件可能是把两块粘在一起的唯一桥梁，所以要在剩余「边」上
@@ -1474,18 +1628,25 @@ def scan_folder(
     ignore_ext: bool = False,
     need_content: bool = True,
     need_name: bool = True,
+    need_meta: bool = False,
     need_similar: bool = False,
     video_frames: int = DEFAULT_FRAMES,
     video_threshold: float = DEFAULT_DIST,
     video_duration_tol: float = DEFAULT_DURATION_TOL,
     video_min_seconds: float = DEFAULT_MIN_SECONDS,
-    video_dense: bool = False,
+    video_contain: bool = False,
     video_dense_interval: float = 2.0,
     video_decode_mode: str = "auto",
     status=None,
+    partial=None,
     stop: threading.Event | None = None,
 ) -> ScanResult:
-    """遍历文件夹并分组，返回 ScanResult。status 是进度回调，stop 用于中途停止。"""
+    """遍历文件夹并分组，返回 ScanResult。status 是进度回调，stop 用于中途停止。
+
+    partial：功能一（名字+大小+时长）做完就回调一次当前结果，让界面**先把三同
+    分组显示出来**，不用等后面几十秒的内容级比对（功能二）。
+    阶段顺序按成本排：遍历 → 功能一（只读容器）→ 逐字节查重 → 同名 → 功能二（抽帧）。
+    """
     result = ScanResult()
     emit = status if status is not None else (lambda _msg: None)
     t0 = time.time()
@@ -1563,7 +1724,106 @@ def scan_folder(
             emit(f"正在遍历文件夹… 已找到 {len(result.files):,} 个文件")
     result.scanned = len(result.files)
 
-    # ---------- 第二步：找内容完全相同的重复文件 ----------
+    # ---------- 第二步：功能一 · 元数据「三同」（名字 + 大小 + 时长）----------
+    # 只读视频容器信息（约 15ms/个，不解码画面），所以这一步几乎总是最先出结果。
+    # 做完立刻通过 partial 交给界面显示：用户要的正是「先遍历一遍名字/大小/时长，
+    # 先显示出来」，内容级比对（功能二）在下面慢慢跑。
+    if need_meta and not stopped():
+        videos = [f for f in result.files
+                  if os.path.splitext(f[2])[1].lower() in VIDEO_EXTS and f[1] >= 1024]
+        if not videos:
+            result.phase = "功能一：没有找到视频文件"
+        elif load_cv2() is None:
+            result.phase = "功能一：未检测到 OpenCV，读不出时长"
+        else:
+            emit(f"功能一：正在读取 {len(videos):,} 个视频的容器信息（时长/分辨率，不解码画面）…")
+            cache_path = video_cache_path()
+            mcache = load_video_cache(cache_path)
+            m_hits: set[str] = set()
+            done = 0
+            cpu = os.cpu_count() or 2
+            # 读容器属性主要是磁盘 IO，并发可以比解码线程多一些
+            with ThreadPoolExecutor(max_workers=min(6, cpu),
+                                    initializer=lower_thread_priority) as pool:
+                futs = {pool.submit(read_video_meta, item[0], None, mcache, stop, m_hits):
+                        item[0] for item in videos}
+                aborted = False
+                for fut in as_completed(futs):
+                    p = futs[fut]
+                    try:
+                        meta = fut.result()
+                    except ScanAborted:
+                        meta, aborted = None, True
+                    except Exception:
+                        meta = None
+                    done += 1
+                    if meta:
+                        result.meta_map[p] = meta
+                    if aborted or stopped():
+                        for f in futs:
+                            f.cancel()
+                        aborted = True
+                        break
+                    if done % 50 == 0 or done == len(videos):
+                        emit(f"功能一：读取容器信息… {done:,}/{len(videos):,}")
+            save_video_cache(cache_path, mcache)
+            if aborted:
+                result.stopped = True
+            else:
+                # 三同分组：名字键 + 字节大小 + 时长（整秒）。
+                # 时长取整秒比较，是因为容器报告的时长会因起始时间戳差几十毫秒而不同，
+                # 严格相等会漏掉真重复；取整后「同名同大小差 30ms」仍算三同。
+                by_key: dict[tuple, list[str]] = defaultdict(list)
+                for item in videos:
+                    meta = result.meta_map.get(item[0])
+                    if not meta or not meta.get("dur"):
+                        continue               # 时长读不出的不参与，交给通用查重/功能二
+                    by_key[(name_key(item[2], ignore_ext), item[1],
+                            int(round(meta["dur"])))].append(item[0])
+                for (nk, size, dur), paths in by_key.items():
+                    if len(paths) < 2:
+                        continue
+                    paths.sort()               # 路径定序：组内顺序不随线程完成顺序抖动
+                    group = {"name": os.path.basename(paths[0]),
+                             "size": size, "dur": float(dur), "paths": paths,
+                             "verified": "unchecked"}
+                    # ≤NAME_HASH_LIMIT 才自动校验内容：宁可如实标注「未校验」，
+                    # 也不为了几行标注把整套大素材重读一遍。
+                    if size <= NAME_HASH_LIMIT and not result.stopped:
+                        digests, failed = set(), False
+                        for p in paths:
+                            if p not in result.hash_map:
+                                try:
+                                    result.hash_map[p] = read_hash(p, stop=stop)
+                                except ScanAborted:
+                                    result.stopped = True
+                                    break
+                                except OSError:
+                                    failed = True
+                                    break
+                            digests.add(result.hash_map[p])
+                        if not failed and not result.stopped and digests:
+                            group["verified"] = ("identical" if len(digests) == 1
+                                                 else "different")
+                    result.meta_groups.append(group)
+                result.meta_groups.sort(key=lambda g: (-g["size"], g["paths"][0]))
+                if result.stopped:
+                    result.phase = "功能一：已手动停止，结果不完整"
+                else:
+                    reused_m = len({k.rsplit("|", 3)[0] for k in m_hits})
+                    n_ident = sum(1 for g in result.meta_groups
+                                  if g["verified"] == "identical")
+                    n_diff = sum(1 for g in result.meta_groups
+                                 if g["verified"] == "different")
+                    result.phase = "功能一完成"
+                    emit(f"功能一：三同 {len(result.meta_groups)} 组"
+                         f"（内容确认相同 {n_ident} 组、内容不同→建议功能二进一步比对 {n_diff} 组"
+                         + (f"，{reused_m:,} 个视频复用缓存元数据" if reused_m else "") + "）")
+                    if partial is not None:
+                        result.seconds = time.time() - t0
+                        partial(snapshot_result(result))
+
+    # ---------- 第三步：内容完全相同的重复文件（逐字节，所有类型）----------
     if need_content and not stopped():
         size_count = Counter(sz for _, sz, _ in result.files)
         candidates = [f for f in result.files if size_count[f[1]] > 1]  # 只有大小相同的才可能重复
@@ -1574,13 +1834,19 @@ def scan_folder(
                 if stopped():
                     result.stopped = True
                     return result
-                try:
-                    head_groups[(size, read_hash(path, HEAD_LIMIT, stop))].append(path)
-                except ScanAborted:
-                    result.stopped = True
-                    return result
-                except OSError as exc:
-                    result.errors.append(f"{path}: {exc}")
+                # 功能一已算过完整哈希的小文件（size ≤ HEAD_LIMIT 时「读头」=「读全文」，
+                # 两种哈希相等）直接复用，省一次打开文件。
+                digest = result.hash_map.get(path) if size <= HEAD_LIMIT else None
+                if digest is None:
+                    try:
+                        digest = read_hash(path, HEAD_LIMIT, stop)
+                    except ScanAborted:
+                        result.stopped = True
+                        return result
+                    except OSError as exc:
+                        result.errors.append(f"{path}: {exc}")
+                        continue
+                head_groups[(size, digest)].append(path)
                 if i % 200 == 0:
                     emit(f"正在比对内容… {i:,}/{len(candidates):,}")
 
@@ -1600,15 +1866,20 @@ def scan_folder(
                     if stopped():
                         result.stopped = True
                         return result
-                    try:
-                        digest = read_hash(p, stop=stop)
-                    except ScanAborted:
-                        result.stopped = True
-                        return result
-                    except OSError as exc:
-                        result.errors.append(f"{p}: {exc}")
-                        continue
-                    result.hash_map[p] = digest
+                    # 功能一（三同 ≤50MB）已经算过完整哈希的直接复用，不再重读一遍磁盘。
+                    # 走到这里 hash_map 里只可能是「完整哈希」：比文件头还小的文件在上面的
+                    # size <= HEAD_LIMIT 分支就处理完了，不会带着头哈希混进这一轮。
+                    digest = result.hash_map.get(p)
+                    if digest is None:
+                        try:
+                            digest = read_hash(p, stop=stop)
+                        except ScanAborted:
+                            result.stopped = True
+                            return result
+                        except OSError as exc:
+                            result.errors.append(f"{p}: {exc}")
+                            continue
+                        result.hash_map[p] = digest
                     final[(size, digest)].append(p)
                     done += 1
                     if done % 50 == 0 and need_full:
@@ -1637,7 +1908,7 @@ def scan_folder(
                 if len(paths) == 1 and size <= HEAD_LIMIT:
                     result.hash_map[paths[0]] = head
 
-    # ---------- 第三步：找文件名相同的文件 ----------
+    # ---------- 第四步：找文件名相同的文件（通用，所有类型）----------
     if need_name and not stopped():
         emit("正在按文件名分组…")
         by_name: dict[str, list[tuple[str, int, str]]] = defaultdict(list)
@@ -1671,8 +1942,11 @@ def scan_folder(
                 if i % 50 == 0:
                     emit(f"正在校验同名文件的内容… {i:,}/{len(todo):,}")
 
-    # ---------- 第四步：相似视频（抽帧 + 感知哈希）----------
+    # ---------- 第五步：功能二 · 视频内容对比（抽帧 + 感知哈希）----------
+    # 「相同视频」始终比对；勾选 contain（合集收录）时同一次扫描顺带滑窗定位
+    # 「长合集里收录了哪些小视频」，两类结论一起给出。
     if need_similar and not stopped():
+        result.phase = "功能二：抽帧比对中…"
         try:
             has_video = any(os.path.splitext(f[2])[1].lower() in VIDEO_EXTS and f[1] >= 1024
                             for f in result.files)
@@ -1685,7 +1959,7 @@ def scan_folder(
                     threshold=video_threshold,
                     duration_tol=video_duration_tol,
                     min_seconds=video_min_seconds,
-                    dense=video_dense,
+                    contain=video_contain,
                     dense_interval=video_dense_interval,
                     decode_mode=video_decode_mode,
                     status=emit,
@@ -1697,13 +1971,21 @@ def scan_folder(
                     # 不要再报「没有发现相似视频」这种误导性的结论
                     result.stopped = True
                 elif not result.video_groups:
-                    result.video_note = "没有发现相似视频"
+                    result.video_note = ("没有发现相同视频或合集收录" if video_contain
+                                         else "没有发现相似视频")
+                else:
+                    result.phase = "功能二完成"
         except RuntimeError as exc:
             result.video_note = str(exc)
         except Exception as exc:
             result.video_note = f"相似视频检测失败：{type(exc).__name__}: {exc}"
 
     result.seconds = time.time() - t0
+    # 收尾：没有设置过阶段（只跑通用查重的老路径）、或阶段停在功能二进行中的，
+    # 统一落到「扫描完成」；有意义的阶段（功能一完成/功能二完成）保留原值。
+    if not result.stopped and (not result.phase
+                               or result.phase.startswith("功能二：抽帧")):
+        result.phase = "扫描完成"
     return result
 
 
@@ -1727,14 +2009,18 @@ class App:
         self._lazy_nodes: dict = {}      # 懒加载：组节点 -> 「插入该组文件行」的函数
 
         self.folder_var = tk.StringVar()
-        self.mode_var = tk.StringVar(value="content")
         self.sub_var = tk.BooleanVar(value=True)
         self.skip_empty_var = tk.BooleanVar(value=True)
         self.ignore_ext_var = tk.BooleanVar(value=False)
         self.min_kb_var = tk.StringVar(value="0")
         self.sort_var = tk.StringVar(value="大小降序（大 → 小）")
         self.status_var = tk.StringVar(value="请选择要扫描的文件夹")
-        self.similar_var = tk.BooleanVar(value=False)
+        # 通用查重（所有文件类型）：内容相同 / 文件名相同
+        self.dup_var = tk.BooleanVar(value=True)
+        self.name_var = tk.BooleanVar(value=True)
+        # 功能一 / 功能二：默认全开，勾选「合集收录」后功能二顺带做包含定位
+        self.meta_var = tk.BooleanVar(value=True)
+        self.similar_var = tk.BooleanVar(value=True)
         self.frames_var = tk.StringVar(value=str(DEFAULT_FRAMES))
         self.dist_var = tk.StringVar(value=str(int(DEFAULT_DIST)))
         self.dtol_var = tk.StringVar(value=str(int(DEFAULT_DURATION_TOL * 100)))
@@ -1746,14 +2032,16 @@ class App:
 
         self._build_ui()
 
-        # 没有 OpenCV 就禁用相似视频与逐帧/合集检测（其余功能照常）
+        # 没有 OpenCV 就禁用功能一/功能二（它们都要读视频容器），通用查重照常
         self.cv2_available = load_cv2() is not None
         if not self.cv2_available:
-            self.similar_chk.configure(state="disabled")
-            self.dense_chk.configure(state="disabled")
+            for chk in (self.meta_chk, self.similar_chk, self.dense_chk):
+                chk.configure(state="disabled")
+            self.meta_var.set(False)
             self.similar_var.set(False)
             self.dense_var.set(False)
-            self.status_var.set("提示：未检测到 OpenCV（cv2），「相似视频 / 逐帧合集」模式已禁用；查重与查同名不受影响")
+            self.status_var.set("提示：未检测到 OpenCV（cv2），功能一「元数据三同」与功能二「视频内容对比」已禁用；"
+                                "内容查重与同名分组不受影响")
 
         self.root.after(100, self._poll_queue)
 
@@ -1781,17 +2069,15 @@ class App:
         self.btn_stop = ttk.Button(row1, text="停止", command=self.stop_scan, state="disabled")
         self.btn_stop.pack(side="left")
 
-        # 第 2 行：扫描选项
+        # 第 2 行：通用选项
         row2 = ttk.Frame(self.root)
         row2.pack(fill="x", **pad)
-        ttk.Label(row2, text="查找：").pack(side="left")
-        ttk.Radiobutton(row2, text="内容相同（重复文件）", value="content",
-                        variable=self.mode_var).pack(side="left")
-        ttk.Radiobutton(row2, text="文件名相同", value="name",
-                        variable=self.mode_var).pack(side="left", padx=(6, 0))
-        ttk.Radiobutton(row2, text="两者都查", value="both",
-                        variable=self.mode_var).pack(side="left", padx=(6, 12))
-
+        self.dup_chk = ttk.Checkbutton(row2, text="内容相同（重复文件，所有类型）",
+                                       variable=self.dup_var)
+        self.dup_chk.pack(side="left", padx=(0, 8))
+        self.name_chk = ttk.Checkbutton(row2, text="文件名相同（所有类型）",
+                                        variable=self.name_var)
+        self.name_chk.pack(side="left", padx=(0, 12))
         ttk.Checkbutton(row2, text="包含子文件夹", variable=self.sub_var).pack(side="left", padx=(0, 8))
         ttk.Checkbutton(row2, text="忽略空文件", variable=self.skip_empty_var).pack(side="left", padx=(0, 8))
         ttk.Checkbutton(row2, text="同名比较忽略扩展名", variable=self.ignore_ext_var).pack(side="left", padx=(0, 12))
@@ -1803,34 +2089,45 @@ class App:
         sort_box.pack(side="left")
         sort_box.bind("<<ComboboxSelected>>", lambda _e: self.render())
 
-        # 第 3 行：相似视频（感知比对）
+        # 第 3 行：功能一 —— 元数据「三同」，最先出结果
         row3 = ttk.Frame(self.root)
         row3.pack(fill="x", **pad)
-        self.similar_chk = ttk.Checkbutton(
-            row3, variable=self.similar_var,
-            text="相似视频（感知比对：抓 1080p/720p 等同一内容的不同版本）",
+        self.meta_chk = ttk.Checkbutton(
+            row3, variable=self.meta_var,
+            text="功能一：名字+大小+时长 三同（只读容器信息，秒级出结果并先显示）",
         )
-        self.similar_chk.pack(side="left")
-        ttk.Label(row3, text="抽帧数：").pack(side="left", padx=(12, 2))
-        ttk.Spinbox(row3, from_=4, to=48, width=4, textvariable=self.frames_var).pack(side="left")
-        ttk.Label(row3, text="平均汉明距离 ≤：").pack(side="left", padx=(10, 2))
-        ttk.Spinbox(row3, from_=0, to=32, width=4, textvariable=self.dist_var).pack(side="left")
-        ttk.Label(row3, text="时长容差%：").pack(side="left", padx=(10, 2))
-        ttk.Spinbox(row3, from_=1, to=50, width=4, textvariable=self.dtol_var).pack(side="left")
-        ttk.Label(row3, text="跳过短于(秒)：").pack(side="left", padx=(10, 2))
-        ttk.Spinbox(row3, from_=0, to=600, width=5, textvariable=self.vmin_var).pack(side="left")
+        self.meta_chk.pack(side="left")
+        ttk.Label(row3, text="组内自动校验内容 ≤50MB（超限标注「未校验」）",
+                  foreground="#666666").pack(side="left", padx=(12, 0))
 
-        # 第 4 行：逐帧/合集包含检测
+        # 第 4 行：功能二 —— 视频内容对比（相同视频 + 可选合集收录）
         row4 = ttk.Frame(self.root)
         row4.pack(fill="x", **pad)
+        self.similar_chk = ttk.Checkbutton(
+            row4, variable=self.similar_var,
+            text="功能二：视频内容对比（揪出相同视频/不同版本）",
+        )
+        self.similar_chk.pack(side="left")
         self.dense_chk = ttk.Checkbutton(
             row4, variable=self.dense_var,
-            text="逐帧/合集包含检测（找「合集里包含了哪些视频」，按固定间隔抽帧）",
+            text="含合集收录（从长合集里揪小视频，较慢）",
         )
-        self.dense_chk.pack(side="left")
-        ttk.Label(row4, text="抽帧间隔(秒)：").pack(side="left", padx=(12, 2))
-        ttk.Spinbox(row4, from_=1, to=10, width=4, textvariable=self.dense_interval_var).pack(side="left")
-        ttk.Label(row4, text="（间隔越小越精确但越慢；合集很长时会自动放大）",
+        self.dense_chk.pack(side="left", padx=(10, 0))
+        ttk.Label(row4, text="抽帧数：").pack(side="left", padx=(12, 2))
+        ttk.Spinbox(row4, from_=4, to=48, width=4, textvariable=self.frames_var).pack(side="left")
+        ttk.Label(row4, text="平均汉明距离 ≤：").pack(side="left", padx=(10, 2))
+        ttk.Spinbox(row4, from_=0, to=32, width=4, textvariable=self.dist_var).pack(side="left")
+        ttk.Label(row4, text="时长容差%：").pack(side="left", padx=(10, 2))
+        ttk.Spinbox(row4, from_=1, to=50, width=4, textvariable=self.dtol_var).pack(side="left")
+        ttk.Label(row4, text="跳过短于(秒)：").pack(side="left", padx=(10, 2))
+        ttk.Spinbox(row4, from_=0, to=600, width=5, textvariable=self.vmin_var).pack(side="left")
+
+        # 第 4b 行：合集收录的抽帧间隔
+        row4b = ttk.Frame(self.root)
+        row4b.pack(fill="x", **pad)
+        ttk.Label(row4b, text="合集抽帧间隔(秒)：").pack(side="left", padx=(0, 2))
+        ttk.Spinbox(row4b, from_=1, to=10, width=4, textvariable=self.dense_interval_var).pack(side="left")
+        ttk.Label(row4b, text="（间隔越小越精确但越慢；合集很长时会自动放大）",
                   foreground="#666666").pack(side="left", padx=(8, 0))
 
         # 第 5 行：解码方式（提速 + 降 CPU 占用）
@@ -1958,7 +2255,6 @@ class App:
             messagebox.showwarning(APP_TITLE, "请先选择一个存在的文件夹。")
             return
 
-        mode = self.mode_var.get()
         self.result = None
         self.group_meta.clear()
         self.tree.delete(*self.tree.get_children())
@@ -1973,17 +2269,20 @@ class App:
             include_sub=self.sub_var.get(),
             min_size=self._min_size_bytes(),
             ignore_ext=self.ignore_ext_var.get(),
-            need_content=mode in ("content", "both"),
-            need_name=mode in ("name", "both"),
+            need_content=self.dup_var.get(),
+            need_name=self.name_var.get(),
+            need_meta=self.meta_var.get() and self.cv2_available,
             need_similar=(self.similar_var.get() or self.dense_var.get()) and self.cv2_available,
             video_frames=self._num(self.frames_var, DEFAULT_FRAMES, 4, 48),
             video_threshold=float(self._num(self.dist_var, DEFAULT_DIST, 0, 32)),
             video_duration_tol=self._num(self.dtol_var, DEFAULT_DURATION_TOL * 100, 1, 50) / 100.0,
             video_min_seconds=float(self._num(self.vmin_var, DEFAULT_MIN_SECONDS, 0, 600)),
-            video_dense=self.dense_var.get(),
+            video_contain=self.dense_var.get(),
             video_dense_interval=float(self._num(self.dense_interval_var, 2.0, 1, 10, cast=float)),
             video_decode_mode=self._decode_code(),
             status=lambda msg: self.queue.put(("status", msg)),
+            # 功能一出结果就推一份快照：先显示三同分组，不等后面的抽帧比对
+            partial=lambda snap: self.queue.put(("partial", snap)),
             stop=self.stop_event,
         )
 
@@ -2013,6 +2312,12 @@ class App:
                         if self.stop_event.is_set():
                             continue
                         self.status_var.set(payload)
+                    elif kind == "partial":
+                        # 功能一的阶段结果：先把三同分组画出来，进度条继续跑功能二
+                        self.result = payload
+                        self.render()
+                        self.status_var.set("；".join(self._summary_parts(payload))
+                                            + "；功能二仍在进行…")
                     elif kind == "result":
                         self.on_result(payload)
                     elif kind == "error":
@@ -2039,20 +2344,33 @@ class App:
 
     def _summary_parts(self, res: ScanResult) -> list:
         parts = [f"共扫描 {res.scanned:,} 个文件，用时 {res.seconds:.1f} 秒"]
+        if res.meta_groups:
+            n_id = sum(1 for g in res.meta_groups if g["verified"] == "identical")
+            n_df = sum(1 for g in res.meta_groups if g["verified"] == "different")
+            n_uc = sum(1 for g in res.meta_groups if g["verified"] == "unchecked")
+            desc = [f"确认相同 {n_id}" if n_id else "",
+                    f"不同版本 {n_df}" if n_df else "",
+                    f"未校验 {n_uc}" if n_uc else ""]
+            desc = " / ".join(x for x in desc if x)
+            parts.append(f"功能一（名字+大小+时长三同）{len(res.meta_groups)} 组（{desc}）")
+        elif self.meta_var.get() and res.phase.startswith("功能一"):
+            parts.append(res.phase)
         if res.content_groups:
             dup_files = sum(len(g) for g in res.content_groups)
             parts.append(f"内容重复 {len(res.content_groups)} 组（{dup_files} 个文件）")
             parts.append(f"可清理空间约 {human_size(res.wasted_bytes)}")
-        elif self.mode_var.get() in ("content", "both"):
+        elif self.dup_var.get():
             parts.append("没有发现内容重复的文件")
         if res.name_groups:
             parts.append(f"同名 {len(res.name_groups)} 组")
-        elif self.mode_var.get() in ("name", "both"):
+        elif self.name_var.get():
             parts.append("没有发现同名文件")
         if self.similar_var.get() or self.dense_var.get():
             if res.video_groups:
                 video_count = sum(len(g["items"]) for g in res.video_groups)
-                label = "相似/合集" if self.dense_var.get() else "相似视频"
+                # 有合集包含组就按实际结果标注，不看勾选状态（partial 快照也可能是老配置跑的）
+                has_contain = any(g.get("kind") == "contains" for g in res.video_groups)
+                label = "功能二（相同视频/合集收录）" if has_contain else "功能二（相同视频）"
                 parts.append(f"{label} {len(res.video_groups)} 组（{video_count} 个文件）")
             elif res.video_note:
                 parts.append(res.video_note)
@@ -2066,8 +2384,9 @@ class App:
         if self.lazy_note:
             # 折叠提示必须活到这里：on_result() 拿到摘要后不会再有别的写入机会
             parts.append(self.lazy_note)
-        if not res.content_groups and not res.name_groups and not res.video_groups:
-            parts.append("未发现重复、同名或相似的文件")
+        if (not res.meta_groups and not res.content_groups
+                and not res.name_groups and not res.video_groups):
+            parts.append("未发现三同、重复、同名或相似的视频")
         return parts
 
     # ---------------- 结果展示 ----------------
@@ -2085,11 +2404,23 @@ class App:
         if res is None:
             return
         desc = self.sort_var.get().startswith("大小降序")
+        sgn = -1 if desc else 1
         # 组数不多时照旧全展开（好看）；组数多则改为折叠 + 展开才加载文件行，
         # 否则一次性插上万行会卡住主线程好几秒。
-        lazy = (len(res.content_groups) + len(res.name_groups)
+        lazy = (len(res.meta_groups) + len(res.content_groups) + len(res.name_groups)
                 + len(res.video_groups)) > LAZY_GROUP_LIMIT
         show_all = not lazy
+
+        if res.meta_groups:
+            secs = sum(len(g["paths"]) for g in res.meta_groups)
+            sec = self.tree.insert(
+                "", "end", text=f"■ 功能一 · 名字+大小+时长 三同（{len(res.meta_groups)} 组，"
+                                f"{secs} 个文件）",
+                values=("", "", "", ""), open=show_all, tags=("section",),
+            )
+            groups = sorted(res.meta_groups, key=lambda g: (sgn * g["size"], g["paths"][0]))
+            for i, group in enumerate(groups, 1):
+                self._insert_meta_group(sec, i, group, lazy=lazy)
 
         if res.content_groups:
             total = sum(sz for g in res.content_groups for _, sz, _ in g)
@@ -2111,9 +2442,12 @@ class App:
 
         if res.video_groups:
             videos = sum(len(g["items"]) for g in res.video_groups)
+            n_cont = sum(1 for g in res.video_groups if g.get("kind") == "contains")
+            head = "功能二 · 视频内容对比" if n_cont else "功能二 · 相同视频/版本"
+            extra = f"，其中合集包含 {n_cont} 组" if n_cont else ""
             sec = self.tree.insert(
-                "", "end", text=f"■ 相似的视频（{len(res.video_groups)} 组，共 {videos} 个文件；"
-                                f"感知比对，非逐字节相同）",
+                "", "end", text=f"■ {head}（{len(res.video_groups)} 组，共 {videos} 个文件"
+                                f"{extra}；感知比对，非逐字节相同）",
                 values=("", "", "", ""), open=show_all, tags=("section",),
             )
             groups = sorted(res.video_groups, key=lambda g: max(r["size"] for r in g["items"]),
@@ -2172,6 +2506,40 @@ class App:
 
         if lazy:
             self._lazy_nodes[node] = fill      # 等用户展开这一组时再插
+        else:
+            fill()
+
+    def _insert_meta_group(self, parent, index, group, lazy=False):
+        """功能一分组：同名 + 同大小 + 同时长；组标题带内容校验结论。"""
+        paths = group["paths"]
+        size, dur = group["size"], group["dur"]
+        verdict = {"identical": "逐字节相同，可放心只留一个",
+                   "different": "内容不同（重编码/不同版本）→ 用功能二判断是否同一内容",
+                   "unchecked": f"超过 {human_size(NAME_HASH_LIMIT)}，未校验内容"}
+        title = (f"第 {index} 组 · {len(paths)} 个文件 · 各 {human_size(size)} · "
+                 f"时长 {mmss(dur)}　·　{verdict.get(group['verified'], '')}")
+        node = self.tree.insert(
+            parent, "end", text=title,
+            values=(human_size(size), f"{size:,}", f"时长 {mmss(dur)}", ""),
+            open=not lazy, tags=("group",),
+        )
+        self.group_meta[node] = ("三同", index)
+
+        def fill():
+            for n, path in enumerate(paths):
+                meta = self.result.meta_map.get(path) if self.result else None
+                info = f"{meta['w']}×{meta['h']}" if meta and meta.get("w") else ""
+                if meta and meta.get("dur"):
+                    info += f"　{mmss(meta['dur'])}"
+                child = self.tree.insert(
+                    node, "end", text=os.path.basename(path),
+                    values=(human_size(size), f"{size:,}", info, path),
+                    tags=("file" if n % 2 == 0 else "file_alt",),
+                )
+                self.group_meta[child] = ("三同", index, path)
+
+        if lazy:
+            self._lazy_nodes[node] = fill
         else:
             fill()
 
@@ -2394,6 +2762,17 @@ class App:
         if not self.result:
             return rows
         res = self.result
+        verdict = {"identical": "内容确认相同",
+                   "different": "内容不同（不同版本）",
+                   "unchecked": "未校验内容"}
+        mdesc = self.sort_var.get().startswith("大小降序")
+        msign = -1 if mdesc else 1
+        for i, group in enumerate(sorted(res.meta_groups,
+                                         key=lambda g: (msign * g["size"], g["paths"][0])), 1):
+            note = f"三同（时长 {mmss(group['dur'])}）| {verdict.get(group['verified'], '')}"
+            for path in group["paths"]:
+                rows.append(("功能一·三同", i, os.path.basename(path),
+                             human_size(group["size"]), group["size"], note, path))
         for kind, groups in (("内容重复", res.content_groups), ("同名", res.name_groups)):
             for i, group in enumerate(self._sorted_groups(groups), 1):
                 hardlinks = self._hardlink_paths(group)
@@ -2480,8 +2859,8 @@ def selftest(folder: str) -> int:
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     except Exception:
         pass
-    # --dense 开启逐帧/合集包含检测；--decode=cpu|gpu 指定解码方式（默认 auto）
-    dense = "--dense" in sys.argv
+    # --contain（旧名 --dense 仍然可用）开启功能二的合集收录
+    dense = "--contain" in sys.argv or "--dense" in sys.argv
     dmode = "auto"
     for a in sys.argv:
         if a.startswith("--decode="):
@@ -2489,11 +2868,19 @@ def selftest(folder: str) -> int:
     if dmode not in ("auto", "cpu", "gpu"):
         dmode = "auto"
     res = scan_folder(folder, include_sub=True, min_size=1, need_content=True,
-                      need_name=True, need_similar=True,
-                      video_dense=dense, video_dense_interval=2.0,
+                      need_name=True, need_meta=True, need_similar=True,
+                      video_contain=dense, video_dense_interval=2.0,
                       video_decode_mode=dmode,
                       status=lambda msg: print("  ·", msg))
     print(f"扫描文件数: {res.scanned}  用时 {res.seconds:.2f}s")
+    print(f"功能一·三同组: {len(res.meta_groups)}")
+    for i, group in enumerate(res.meta_groups, 1):
+        vlab = {"identical": "逐字节相同", "different": "内容不同",
+                "unchecked": "未校验"}[group["verified"]]
+        print(f"  [三同] 第 {i} 组，{len(group['paths'])} 个 · {human_size(group['size'])}"
+              f" · 时长 {mmss(group['dur'])} · {vlab}")
+        for path in group["paths"]:
+            print(f"      {path}")
     print(f"内容重复组: {len(res.content_groups)}   可清理: {human_size(res.wasted_bytes)}")
     for i, group in enumerate(sorted(res.content_groups,
                                      key=lambda g: (-max(s for _, s, _ in g),
@@ -2536,6 +2923,9 @@ def selftest(folder: str) -> int:
 
 
 def main() -> int:
+    if len(sys.argv) > 1 and sys.argv[1] in ("--version", "-V"):
+        print(APP_VERSION)
+        return 0
     if len(sys.argv) > 1 and sys.argv[1] == "--selftest":
         # 第 2 个参数是文件夹；后面可能还有 --dense 之类的开关，不能被当成路径
         folder = "."

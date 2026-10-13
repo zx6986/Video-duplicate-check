@@ -29,4 +29,5 @@ similar_video_cache.json.tmp
 launch_log.txt
 __*.tmp__
 .testtmp/
+.workbuddy/
 __pycache__/

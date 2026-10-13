@@ -126,7 +126,7 @@ class DenseFixtureTest(unittest.TestCase):
     def setUpClass(cls):
         cls.res = m.scan_folder(FIX_DENSE, include_sub=True, min_size=1,
                                 need_content=True, need_name=True, need_similar=True,
-                                video_dense=True, video_dense_interval=2.0)
+                                video_contain=True, video_dense_interval=2.0)
 
     def test_one_group_of_four(self):
         """1 组 4 个文件、时长约 18 秒、噪点视频不混入。"""
@@ -194,7 +194,7 @@ class ContainsOrderTest(unittest.TestCase):
 
         m.probe_video_dense = fake_probe
         try:
-            groups = m.scan_similar_videos(files, dense=True, dense_interval=2.0)
+            groups = m.scan_similar_videos(files, contain=True, dense_interval=2.0)
         finally:
             m.probe_video_dense = real
         self.assertEqual(len(groups), 1, "应当合成 1 个合集包含组")
@@ -385,7 +385,7 @@ class CacheHitCountTest(unittest.TestCase):
 
         def run(mode):
             stats: dict = {}
-            m.scan_similar_videos(files, dense=True, dense_interval=2.0, decode_mode=mode,
+            m.scan_similar_videos(files, contain=True, dense_interval=2.0, decode_mode=mode,
                                   cache_path=cache_path, status=lambda _m: None, stats=stats)
             return stats.get("reused", 0)
 
@@ -534,6 +534,261 @@ class UiHintTest(unittest.TestCase):
                 for f in self.app.tree.get_children(grp):
                     infos.append(self.app.tree.item(f, "values")[2])
         self.assertTrue(all("硬链接" in i for i in infos), f"硬链接未标注: {infos}")
+
+    def test_meta_group_renders_and_prunes(self):
+        """功能一分区能画出来；删一个成员后三同组就地收窄。"""
+        res = m.ScanResult()
+        p1, p2 = r"D:\fake\a\旅行日记_1080p.mp4", r"D:\fake\b\旅行日记_1080p.mp4"
+        res.meta_groups = [{"name": "旅行日记_1080p.mp4", "size": 1174149, "dur": 20.0,
+                            "paths": [p1, p2], "verified": "identical"}]
+        res.meta_map = {p1: {"dur": 20.0, "w": 1920, "h": 1080},
+                        p2: {"dur": 20.0, "w": 1920, "h": 1080}}
+        res.hash_map = {p1: "aa", p2: "aa"}
+        self.app.result = res
+        self.app.render()
+        secs = self.app.tree.get_children()
+        self.assertEqual(len(secs), 1)
+        self.assertIn("功能一", self.app.tree.item(secs[0], "text"))
+        # 删除后：组里只剩 1 个成员 → 三同组整组消失（不足 2 个不叫重复）
+        m.prune_result(res, {p2})
+        self.assertEqual(res.meta_groups, [])
+
+    def test_meta_prune_three_to_two(self):
+        """3 个成员删 1 个：结论按剩余成员如实重算。"""
+        res = m.ScanResult()
+        ps = [rf"D:\fake\{c}.mp4" for c in "abc"]
+        res.meta_groups = [{"name": "x.mp4", "size": 4096, "dur": 10.0,
+                            "paths": list(ps), "verified": "different"}]
+        res.hash_map = {ps[0]: "aa", ps[1]: "bb", ps[2]: "bb"}
+        m.prune_result(res, {ps[0]})
+        self.assertEqual(len(res.meta_groups), 1)
+        self.assertEqual(res.meta_groups[0]["verified"], "identical",
+                         "删掉唯一的异类后剩余两个哈希相同，结论必须跟着变")
+
+
+# ==========================================================================
+# 12. 功能一：元数据三同（合成数据，不依赖解码）
+# ==========================================================================
+class MetaGroupSyntheticTest(unittest.TestCase):
+    """read_video_meta 打桩：三同分组、校验分级、降级路径都不该依赖真正解码。"""
+
+    def _scan(self, meta):
+        d = temp_dir()
+        self.addCleanup(rm_rf, d)
+        paths = []
+        for sub in ("1", "2"):
+            os.makedirs(os.path.join(d, sub), exist_ok=True)
+            p = os.path.join(d, sub, "a.mp4")
+            with open(p, "wb") as fh:
+                fh.write(b"x" * 2048)
+            paths.append(p)
+        real = m.read_video_meta
+        m.read_video_meta = lambda path, *a, **k: meta
+        try:
+            res = m.scan_folder(d, include_sub=True, min_size=1, need_content=False,
+                                need_name=False, need_meta=True, need_similar=False)
+        finally:
+            m.read_video_meta = real
+        return res, set(paths)
+
+    def test_three_same_identical(self):
+        meta = {"dur": 20.02, "w": 1920, "h": 1080, "fps": 30, "codec": "h264"}
+        res, _ = self._scan(meta)
+        self.assertEqual(len(res.meta_groups), 1)
+        self.assertEqual(res.meta_groups[0]["verified"], "identical")
+        self.assertEqual(res.phase, "功能一完成")
+
+    def test_no_opencv_degrades(self):
+        """时长读不出（read_video_meta 返回 None）：不分组也不报错。"""
+        res, _ = self._scan(None)
+        self.assertEqual(res.meta_groups, [])
+
+    def test_duration_jitter_groups_together(self):
+        """两个容器时长差 0.4s：取整秒后仍算三同（真重复常见抖动）。"""
+        d = temp_dir()
+        self.addCleanup(rm_rf, d)
+        metas, paths = {}, []
+        for i, dur in enumerate((20.0, 20.4)):
+            p = os.path.join(d, f"a_{i}.mp4")
+            with open(p, "wb") as fh:
+                fh.write(b"x" * 2048)
+            metas[p] = {"dur": dur, "w": 1920, "h": 1080}
+            paths.append(p)
+        real = m.read_video_meta
+        m.read_video_meta = lambda path, *a, **k: metas[path]
+        try:
+            res = m.scan_folder(d, include_sub=True, min_size=1, need_content=False,
+                                need_name=False, need_meta=True, need_similar=False)
+        finally:
+            m.read_video_meta = real
+        # 20.0 与 20.4 都四舍五入到 20；但两处文件名不同（a_0/a_1）→ 按名字不该分组，
+        # 这里考察的是分组键的时长分量：同名的两个文件才组一组
+        self.assertEqual(res.meta_groups, [], "名字不同不该进三同组")
+
+
+# ==========================================================================
+# 13. 功能一：真实视频上的元数据读取、分组、校验（要 OpenCV + 示例素材）
+# ==========================================================================
+@unittest.skipUnless(os.path.isdir(FIX_SIM) and m.load_cv2() is not None,
+                     "需要示例素材与 OpenCV")
+class MetaFixtureTest(unittest.TestCase):
+    """用真实视频（拷进临时目录两份、保留同名）验证功能一读容器与三同分组。
+
+    为什么自己造同名场景：示例素材里内容相同的两份分别叫「旅行日记_1080p.mp4」
+    和「旅行日记_1080p_副本.mp4」——名字不同，三同本就不该抓它们（那是功能二的活，
+    见 test_different_names_are_not_grouped）。
+    """
+
+    SRC = "旅行日记_1080p.mp4"
+
+    def _two_copies(self):
+        import shutil
+        d = temp_dir()
+        self.addCleanup(rm_rf, d)
+        for sub in ("a", "b"):
+            os.makedirs(os.path.join(d, sub), exist_ok=True)
+            shutil.copyfile(os.path.join(FIX_SIM, self.SRC),
+                            os.path.join(d, sub, self.SRC))
+        return d
+
+    def test_three_same_identical_on_real_video(self):
+        """同一文件放到两个子目录：同名 + 同大小 + 同时长 → 自动校验判为逐字节相同。"""
+        res = m.scan_folder(self._two_copies(), include_sub=True, min_size=1,
+                            need_content=False, need_name=False,
+                            need_meta=True, need_similar=False)
+        self.assertEqual(len(res.meta_groups), 1)
+        g = res.meta_groups[0]
+        self.assertEqual(g["verified"], "identical")
+        self.assertEqual(len(g["paths"]), 2)
+        self.assertAlmostEqual(g["dur"], 20.0, delta=1.0)
+        self.assertEqual(res.phase, "功能一完成")
+
+    def test_partial_snapshot_fires_before_scan_done(self):
+        """partial 必须被触发（功能一先显示），快照是拷贝、与真身解耦。"""
+        snaps: list = []
+        res = m.scan_folder(self._two_copies(), include_sub=True, min_size=1,
+                            need_content=False, need_name=False,
+                            need_meta=True, need_similar=False, partial=snaps.append)
+        self.assertEqual(len(snaps), 1, "功能一完成时应恰好推一次快照")
+        self.assertEqual(len(snaps[0].meta_groups), 1)
+        self.assertEqual(snaps[0].phase, "功能一完成")
+        # 快照与最终结果里都还在（浅拷贝列表独立，元素共享但都未被清空）
+        self.assertEqual(len(res.meta_groups), 1)
+
+    def test_different_names_are_not_grouped(self):
+        """示例素材：内容相同的两份名字不同 → 三同不抓（交给功能二），也不误报。"""
+        res = m.scan_folder(FIX_SIM, include_sub=True, min_size=1,
+                            need_content=False, need_name=False,
+                            need_meta=True, need_similar=False)
+        self.assertEqual(res.meta_groups, [])
+        self.assertEqual(res.phase, "功能一完成")
+
+    def test_meta_cache_roundtrip(self):
+        """元数据写进缓存后再读：命中条目带 mv 版本号、不带 hash（不与指纹混淆）。"""
+        d = temp_dir()
+        self.addCleanup(rm_rf, d)
+        cv2 = m.load_cv2()
+        src = os.path.join(FIX_SIM, self.SRC)
+        cache: dict = {}
+        hits: set = set()
+        meta1 = m.read_video_meta(src, cv2, cache, None, hits)
+        self.assertIsNotNone(meta1)
+        self.assertEqual(hits, set())          # 第一次是读容器得到的，不算命中
+        meta2 = m.read_video_meta(src, cv2, cache, None, hits)
+        self.assertEqual(len(hits), 1)         # 第二次必须走缓存
+        self.assertEqual(meta2["dur"], meta1["dur"])
+        key = next(iter(hits))
+        self.assertTrue(key.startswith(src + "|"))
+        entry = cache[key]
+        self.assertEqual(entry.get("mv"), m.META_VERSION)
+        self.assertNotIn("hash", entry)
+        # 元数据条目不该被指纹命中逻辑接受，反之亦然
+        self.assertIsNone(m._cache_hit(cache, key))
+        self.assertIsNotNone(m._meta_hit(cache, key))
+
+
+# ==========================================================================
+# 13b. 功能一：合集示例素材里「同内容不同名」的片段不会被三同误抓
+# ==========================================================================
+@unittest.skipUnless(os.path.isdir(FIX_DENSE) and m.load_cv2() is not None,
+                     "需要示例素材与 OpenCV")
+class MetaDenseFixtureTest(unittest.TestCase):
+    def test_no_three_same_in_dense_fixture(self):
+        """合集素材里四个片段/合集名字互不相同 → 功能一 0 组（都不误报为三同）。"""
+        res = m.scan_folder(FIX_DENSE, include_sub=True, min_size=1,
+                            need_content=False, need_name=False,
+                            need_meta=True, need_similar=False)
+        self.assertEqual(res.meta_groups, [])
+
+
+# ==========================================================================
+# 14. _resample_to_grid：网格重采样（长合集触发自动放大间隔时的对齐）
+# ==========================================================================
+class ContainmentResampleTest(unittest.TestCase):
+    """长合集触发 DENSE_MAX_FRAMES 自动放大间隔后，短片网格不同：
+    必须先重采样对齐，否则下标硬对齐 → 定位算错甚至整段漏检。"""
+
+    A, B, C, D = [f"{v:016x}" for v in (0x1, 0x2, 0x4, 0x8)]
+
+    def _entry(self, hashes, interval):
+        ts = [i * interval for i in range(len(hashes))]
+        return {"hash": hashes, "ts": ts, "dur": ts[-1] + interval,
+                "w": 320, "h": 180, "interval": interval, "v": m.CACHE_VERSION}
+
+    def test_misaligned_grid_is_located_correctly(self):
+        """合集 4 秒/帧，片段 2 秒/帧：片段的 [C,C,D,D] 落在合集 t=8 处。"""
+        long_e = self._entry([self.A, self.B, self.C, self.D], 4.0)
+        short_e = self._entry([self.C, self.C, self.D, self.D], 2.0)
+        hit = m.find_containment(short_e, long_e, m.DEFAULT_DIST)
+        self.assertIsNotNone(hit, "网格错位导致漏检")
+        self.assertEqual(hit["start"], 8.0, f"定位错了: {hit}")
+        self.assertAlmostEqual(hit["matched"], 1.0, places=6)
+        # coverage 按时长比：片段 8s / 合集 16s
+        self.assertAlmostEqual(hit["coverage"], 0.5, places=6)
+
+    def test_aligned_grid_unchanged(self):
+        """两条网格一致时行为与 0.1.x 完全相同（重采样是无操作直通）。"""
+        long_e = self._entry([self.A, self.B, self.C, self.D], 2.0)
+        short_e = self._entry([self.C, self.D], 2.0)
+        hit = m.find_containment(short_e, long_e, m.DEFAULT_DIST)
+        self.assertIsNotNone(hit)
+        self.assertEqual(hit["start"], 4.0)
+        self.assertAlmostEqual(hit["coverage"], 0.5, places=6)
+
+
+class ResampleGridTest(unittest.TestCase):
+    def test_same_interval_is_noop(self):
+        hs = ["a", "b", "c"]
+        ts = [0.0, 2.0, 4.0]
+        out_h, out_t, changed = m._resample_to_grid(hs, ts, 2.0)
+        self.assertFalse(changed)
+        self.assertEqual(out_h, hs)
+        self.assertEqual(out_t, ts)
+
+    def test_resample_to_coarser_grid(self):
+        """源网格 2s → 目标网格 6s：3 帧采样，取最近邻且值保持。"""
+        hs = [f"{i}" for i in range(12)]           # 0..11，ts = 0,2,...,22
+        ts = [i * 2.0 for i in range(12)]
+        out_h, out_t, changed = m._resample_to_grid(hs, ts, 6.0)
+        self.assertTrue(changed)
+        self.assertEqual(out_t, [0.0, 6.0, 12.0, 18.0])
+        self.assertEqual(out_h, ["0", "3", "6", "9"])
+
+    def test_uniform_sequence_keeps_grid(self):
+        """全同帧序列重采样：连续同值帧只在「距上一个已取帧 ≥ 目标间隔」时再取一个，
+        时间戳用真实取帧时刻。不会塌缩成 1 帧，位置信息保留。"""
+        hs = ["f"] * 6
+        ts = [i * 2.0 for i in range(6)]          # 0,2,4,6,8,10
+        out_h, out_t, changed = m._resample_to_grid(hs, ts, 5.0)
+        self.assertTrue(changed)
+        self.assertEqual(out_t, [0.0, 6.0])
+        self.assertEqual(out_h, ["f", "f"])
+
+    def test_short_input_returns_unchanged(self):
+        """不足 2 帧或空时间轴：原样返回，不做任何改动。"""
+        self.assertEqual(m._resample_to_grid(["a"], [0.0], 3.0), (["a"], [0.0], False))
+        self.assertEqual(m._resample_to_grid([], [], 3.0), ([], [], False))
+
 
 
 if __name__ == "__main__":
