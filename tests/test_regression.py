@@ -566,6 +566,116 @@ class UiHintTest(unittest.TestCase):
                          "删掉唯一的异类后剩余两个哈希相同，结论必须跟着变")
 
 
+class UiFeatureTest(unittest.TestCase):
+    """0.2.2 界面能力：点表头排序 / 结果内查找 / 键盘整组展开 / 进度百分比。"""
+
+    def setUp(self):
+        try:
+            self.root = tk.Tk()
+        except tk.TclError as exc:
+            self.skipTest(f"没有可用的显示环境：{exc}")
+        self.root.withdraw()
+        self.app = m.App(self.root)
+
+    def tearDown(self):
+        self.root.destroy()
+
+    def _one_content_group(self, sizes):
+        """造一个内容重复组，成员大小 = sizes，返回 (路径列表)。"""
+        res = m.ScanResult()
+        names = [f"f{i}.bin" for i in range(len(sizes))]
+        paths = [rf"D:\fake\{nm}" for nm in names]
+        res.content_groups = [list(zip(paths, sizes, names))]
+        self.app.result = res
+        self.app.render()
+        return paths
+
+    def _leaf_rows(self):
+        """把树里所有文件行（group_meta 三元组）按当前显示顺序取出来。"""
+        out = []
+
+        def walk(node):
+            for c in self.app.tree.get_children(node):
+                if len(self.app.group_meta.get(c, ())) == 3:
+                    out.append(c)
+                walk(c)
+
+        walk("")
+        return out
+
+    def test_sort_by_column_orders_leaves_numerically(self):
+        """点「字节数」表头：文件行按数值（非字典序）重排，再点切换升降序。"""
+        # 2、10、9 字节：字典序会是 "10"<"2"<"9"，数值序应是 2、9、10
+        self._one_content_group([2, 10, 9])
+        self.app.sort_by_column("bytes")            # 默认降序
+        leaves = self._leaf_rows()
+        bytes_col = [int(self.app.tree.item(n, "values")[1].replace(",", "")) for n in leaves]
+        self.assertEqual(bytes_col, [10, 9, 2], f"降序应为数值序: {bytes_col}")
+        self.app.sort_by_column("bytes")            # 再点 → 升序
+        leaves = self._leaf_rows()
+        bytes_col = [int(self.app.tree.item(n, "values")[1].replace(",", "")) for n in leaves]
+        self.assertEqual(bytes_col, [2, 9, 10], f"升序应为数值序: {bytes_col}")
+        self.assertIn("▲", self.app.tree.heading("bytes")["text"], "升序表头应有 ▲")
+
+    def test_sort_keeps_section_and_group_in_place(self):
+        """排序只动文件行，分区/组标题留在原位（不动树形层级）。"""
+        self._one_content_group([5, 3])
+        secs_before = list(self.app.tree.get_children())
+        self.app.sort_by_column("size")
+        self.assertEqual(list(self.app.tree.get_children()), secs_before,
+                         "分区行不应被排序挪动")
+
+    def test_apply_filter_marks_and_restores(self):
+        """查找命中行标黄、未命中变灰；清空后恢复原始斑马纹。"""
+        self._one_content_group([100, 200])
+        leaves = self._leaf_rows()
+        base_tags = [tuple(self.app.tree.item(n, "tags")) for n in leaves]
+        hit = next(n for n in leaves if self.app.tree.item(n, "text") == "f0.bin")
+        other = next(n for n in leaves if n != hit)
+        # 命中 f0（文件名含 f0）
+        self.app.filter_var.set("f0")
+        self.app.apply_filter()
+        self.assertIn("matched", tuple(self.app.tree.item(hit, "tags")), "命中行应标黄")
+        self.assertIn("dim", tuple(self.app.tree.item(other, "tags")), "未命中行应变灰")
+        # 清空 → 完全恢复原始 tag（含斑马纹 file/file_alt）
+        self.app.filter_var.set("")
+        self.app.apply_filter()
+        restored = [tuple(self.app.tree.item(n, "tags")) for n in leaves]
+        self.assertEqual(restored, base_tags, "清空后应逐行恢复原始 tag")
+
+    def test_key_expand_fills_lazy_group(self):
+        """PageUp/PageDown 命中的折叠组：_key_expand 触发懒加载补插文件行。"""
+        res = m.ScanResult()
+        res.scanned = 500
+        res.seconds = 1.0
+        for g in range(100):                         # 超过 LAZY_GROUP_LIMIT → 折叠
+            group = [(rf"D:\fake\d{g:03d}\f{k}.bin", 1000 * (g + 1), f"f{k}.bin")
+                     for k in range(5)]
+            res.content_groups.append(group)
+        self.app.result = res
+        self.app.on_result(res)
+        self.assertEqual(len(self.app._lazy_nodes), 100)
+        node = next(iter(self.app._lazy_nodes))
+        self.app.tree.focus(node)
+        self.assertEqual(len(self.app.tree.get_children(node)), 0)   # 折叠时子行未插
+        self.app._key_expand()
+        self.assertEqual(len(self.app.tree.get_children(node)), 5, "展开后应补插 5 个文件行")
+        self.assertTrue(self.app.tree.item(node, "open"), "补载后必须真正展开，否则用户看不到行")
+        self.assertNotIn(node, self.app._lazy_nodes, "补载后应从懒加载表移除")
+
+    def test_track_progress_percent_and_fallback(self):
+        """带 x/y 的阶段消息 → 定量百分比；解析不到 → 跑马灯且不显示假百分比。"""
+        self.app._track_progress("功能一：读取容器信息… 120/500")
+        self.assertEqual(str(self.app.progress["mode"]), "determinate")
+        self.assertEqual(self.app.pct_var.get(), "10%", "功能一阶段过半应落在 8~18% 区间")
+        self.app._track_progress("正在抽帧分析… 45/90")
+        self.assertEqual(self.app.pct_var.get(), "63%")
+        self.app._track_progress("一条没有进度数字的消息")
+        self.assertEqual(str(self.app.progress["mode"]), "indeterminate")
+        self.assertEqual(self.app.pct_var.get(), "", "解析不到时不应显示百分比")
+
+
+
 # ==========================================================================
 # 12. 功能一：元数据三同（合成数据，不依赖解码）
 # ==========================================================================

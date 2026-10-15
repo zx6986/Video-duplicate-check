@@ -1,10 +1,10 @@
 # -*- coding: utf-8 -*-
 """
-视频重复对比工具 v0.2.0
+视频重复对比工具 v0.2.2
 =====================================
 功能（0.2.0 起整合为「两大功能」，按成本从低到高依次执行）：
   1. 通用查重：内容完全相同的重复文件（所有类型，BLAKE2b 逐字节校验）
-  2. 功能一 · 元数据三同：先遍历一遍「文件名 + 大小 + 时长」，只读视频容器
+  2. 功能一 · 名字+大小+时长 三同：先遍历一遍「文件名 + 大小 + 时长」，只读视频容器
      信息、不解码画面，秒级出结果并**先行显示**；组内自动做哈希校验，给出
      「逐字节相同 / 内容不同（不同版本）/ 未校验内容」三档结论
   3. 功能二 · 视频内容对比：抽帧算感知哈希（pHash），一次扫描同时给两类结论：
@@ -12,7 +12,7 @@
      ② 超长合集里收录了哪些小视频，定位到第几分几秒（可选项，较慢）
 
   结果按文件大小排列，标出完整路径与大小，可导出 CSV / TXT 报告，
-  也可双击打开文件或所在文件夹；删除后结果就地更新，不重新解码。
+  双击打开文件、右键打开所在文件夹；删除后结果就地更新，不重新解码。
 
 运行环境：
   - 通用查重：Python 3.8+ 标准库即可
@@ -26,6 +26,7 @@ import hashlib
 import json
 import os
 import queue
+import re
 import shutil
 import subprocess
 import sys
@@ -55,8 +56,8 @@ if sys.platform == "win32":  # 让窗口在高分屏上不发虚
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
-APP_TITLE = "视频重复对比工具 v0.2.1"
-APP_VERSION = "0.2.1"
+APP_TITLE = "视频重复对比工具 v0.2.2"
+APP_VERSION = "0.2.2"
 CHUNK_SIZE = 4 * 1024 * 1024        # 哈希读取块加大到 4MB：大文件少 4 倍系统调用，磁盘更友好
 HEAD_LIMIT = 128 * 1024             # 第一轮只读文件头 128KB 做快速比对
 UNITS = ["B", "KB", "MB", "GB", "TB", "PB"]
@@ -2079,8 +2080,8 @@ class App:
     def __init__(self, master: tk.Tk | None = None) -> None:
         self.root = master or tk.Tk()
         self.root.title(APP_TITLE)
-        self.root.geometry("1180x700")
-        self.root.minsize(900, 520)
+        self.root.geometry("1320x780")
+        self.root.minsize(980, 580)
 
         self.queue: queue.Queue = queue.Queue()
         self.stop_event = threading.Event()
@@ -2126,185 +2127,396 @@ class App:
             self.meta_fuzzy_var.set(False)
             self.similar_var.set(False)
             self.dense_var.set(False)
-            self.status_var.set("提示：未检测到 OpenCV（cv2），功能一「元数据三同」与功能二「视频内容对比」已禁用；"
+            self.status_var.set("提示：未检测到 OpenCV（cv2），功能一「名字+大小+时长 三同」与功能二「视频内容对比」已禁用；"
                                 "内容查重与同名分组不受影响")
 
         self.root.after(100, self._poll_queue)
 
     # ---------------- 界面搭建 ----------------
     def _build_ui(self) -> None:
+        """外观：仿桌面工具的分区卡片式布局。只动表现层，
+        所有被测钩子（tree / status_var / group_meta / _lazy_nodes / 各 *_chk、*_var、
+        btn_start / btn_stop / progress / decode_box / ffmpeg_hint）保持原名不变。"""
         style = ttk.Style()
         try:
             style.theme_use("vista")
         except tk.TclError:
             pass
-        style.configure("Treeview", rowheight=24)
-        style.configure("Section.TLabel", font=("Microsoft YaHei UI", 10, "bold"))
+        base = ("Microsoft YaHei UI", 10)
+        small = ("Microsoft YaHei UI", 9)
+        style.configure(".", font=base)
+        style.configure("Treeview", rowheight=25, font=base)
+        style.configure("Treeview.Heading", font=("Microsoft YaHei UI", 9, "bold"))
+        style.configure("TButton", padding=(10, 4))
+        style.configure("Accent.TButton", padding=(16, 5), font=("Microsoft YaHei UI", 10, "bold"))
+        style.configure("TCheckbutton", font=base)
+        # 注意：vista 主题下自设 Frame/Label 背景色不一定画得出来，所以分区靠 Labelframe 的
+        # 边框与标题，弱化文字只靠前景色，避免「半白半灰」的花屏。
+        style.configure("TLabelframe", borderwidth=1, relief="solid", padding=(8, 4))
+        style.configure("TLabelframe.Label", font=("Microsoft YaHei UI", 9, "bold"),
+                        foreground="#2c3e50")
+        style.configure("Muted.TLabel", foreground="#6b7280", font=small)
+        style.configure("TNotebook.Tab", padding=(14, 6), font=base)
 
-        pad = {"padx": 6, "pady": 4}
+        wrap = ttk.Frame(self.root)
+        wrap.pack(fill="both", expand=True, padx=8, pady=(8, 0))
 
-        # 第 1 行：文件夹选择
-        row1 = ttk.Frame(self.root)
-        row1.pack(fill="x", **pad)
-        ttk.Label(row1, text="文件夹：").pack(side="left")
-        entry = ttk.Entry(row1, textvariable=self.folder_var)
-        entry.pack(side="left", fill="x", expand=True, padx=(0, 6))
-        ttk.Button(row1, text="选择文件夹…", command=self.choose_folder).pack(side="left")
-        self.btn_start = ttk.Button(row1, text="开始扫描", command=self.start_scan)
-        self.btn_start.pack(side="left", padx=6)
-        self.btn_stop = ttk.Button(row1, text="停止", command=self.stop_scan, state="disabled")
-        self.btn_stop.pack(side="left")
+        # ===== 顶部：文件夹选择 + 开始/停止（独立卡片，最显眼）=====
+        top = ttk.Frame(wrap)
+        top.pack(fill="x", padx=8, pady=8)
+        ttk.Label(top, text="文件夹", style="Muted.TLabel").pack(side="left", padx=(6, 6))
+        entry = ttk.Entry(top, textvariable=self.folder_var, font=base)
+        entry.pack(side="left", fill="x", expand=True, padx=(0, 8))
+        ttk.Button(top, text="选择文件夹…", command=self.choose_folder).pack(side="left", padx=(0, 6))
+        self.btn_start = ttk.Button(top, text="开始扫描", command=self.start_scan,
+                                    style="Accent.TButton")
+        self.btn_start.pack(side="left", padx=(0, 6))
+        self.btn_stop = ttk.Button(top, text="停止", command=self.stop_scan, state="disabled")
+        self.btn_stop.pack(side="left", padx=(0, 6))
 
-        # 第 2 行：通用选项
-        row2 = ttk.Frame(self.root)
-        row2.pack(fill="x", **pad)
-        self.dup_chk = ttk.Checkbutton(row2, text="内容相同（重复文件，所有类型）",
+        # ===== 选项区：三个功能块各一张卡片，横向排布 =====
+        opts = ttk.Frame(wrap)
+        opts.pack(fill="x", padx=8, pady=(0, 6))
+        opts.columnconfigure(1, weight=1)
+        opts.columnconfigure(2, weight=2)
+
+        # —— 卡片 1：扫描范围 ——
+        scope = ttk.LabelFrame(opts, text="扫描范围")
+        scope.grid(row=0, column=0, sticky="n", padx=(0, 8), pady=0)
+        self.dup_chk = ttk.Checkbutton(scope, text="内容相同（重复文件，所有类型）",
                                        variable=self.dup_var)
-        self.dup_chk.pack(side="left", padx=(0, 8))
-        self.name_chk = ttk.Checkbutton(row2, text="文件名相同（所有类型）",
+        self.dup_chk.grid(row=0, column=0, sticky="w", padx=8, pady=(4, 1))
+        self.name_chk = ttk.Checkbutton(scope, text="文件名相同（所有类型）",
                                         variable=self.name_var)
-        self.name_chk.pack(side="left", padx=(0, 12))
-        ttk.Checkbutton(row2, text="包含子文件夹", variable=self.sub_var).pack(side="left", padx=(0, 8))
-        ttk.Checkbutton(row2, text="忽略空文件", variable=self.skip_empty_var).pack(side="left", padx=(0, 8))
-        ttk.Checkbutton(row2, text="同名比较忽略扩展名", variable=self.ignore_ext_var).pack(side="left", padx=(0, 12))
-        ttk.Label(row2, text="最小文件(KB)：").pack(side="left")
-        ttk.Entry(row2, textvariable=self.min_kb_var, width=8).pack(side="left", padx=(0, 12))
-        ttk.Label(row2, text="排序：").pack(side="left")
-        sort_box = ttk.Combobox(row2, textvariable=self.sort_var, width=18, state="readonly",
-                                values=["大小降序（大 → 小）", "大小升序（小 → 大）"])
-        sort_box.pack(side="left")
-        sort_box.bind("<<ComboboxSelected>>", lambda _e: self.render())
+        self.name_chk.grid(row=1, column=0, sticky="w", padx=8, pady=1)
+        ttk.Checkbutton(scope, text="包含子文件夹", variable=self.sub_var).grid(
+            row=2, column=0, sticky="w", padx=8, pady=1)
+        ttk.Checkbutton(scope, text="忽略空文件", variable=self.skip_empty_var).grid(
+            row=3, column=0, sticky="w", padx=8, pady=1)
+        ttk.Checkbutton(scope, text="同名比较忽略扩展名", variable=self.ignore_ext_var).grid(
+            row=4, column=0, sticky="w", padx=8, pady=(1, 2))
+        mkf = ttk.Frame(scope)
+        mkf.grid(row=5, column=0, sticky="w", padx=8, pady=(1, 4))
+        ttk.Label(mkf, text="最小文件(KB)", style="Muted.TLabel").pack(side="left", padx=(0, 6))
+        ttk.Entry(mkf, textvariable=self.min_kb_var, width=8, justify="center").pack(side="left")
 
-        # 第 3 行：功能一 —— 元数据「三同」，最先出结果
-        row3 = ttk.Frame(self.root)
-        row3.pack(fill="x", **pad)
+        # —— 卡片 2：功能一 + 功能二 开关 ——
+        feats = ttk.LabelFrame(opts, text="视频比对")
+        feats.grid(row=0, column=1, sticky="new", padx=(0, 8))
         self.meta_chk = ttk.Checkbutton(
-            row3, variable=self.meta_var,
-            text="功能一：名字+大小+时长 三同（只读容器信息，秒级出结果并先显示）",
+            feats, variable=self.meta_var,
+            text="功能一：名字+大小+时长 三同（只读容器，秒级先显示）",
         )
-        self.meta_chk.pack(side="left")
+        self.meta_chk.grid(row=0, column=0, sticky="w", padx=8, pady=(4, 1))
         self.meta_fuzzy_chk = ttk.Checkbutton(
-            row3, variable=self.meta_fuzzy_var,
-            text="允许名字差一点（前缀相同，如 cumkey / cumkeysfm；仍要求同大小+同时长）",
+            feats, variable=self.meta_fuzzy_var,
+            text="允许名字差一点（前缀相同，如 cumkey / cumkeysfm）",
         )
-        self.meta_fuzzy_chk.pack(side="left", padx=(10, 0))
-        ttk.Label(row3, text="组内自动校验内容 ≤50MB（超限标注「未校验」）",
-                  foreground="#666666").pack(side="left", padx=(12, 0))
-
-        # 第 4 行：功能二 —— 视频内容对比（相同视频 + 可选合集收录）
-        row4 = ttk.Frame(self.root)
-        row4.pack(fill="x", **pad)
+        self.meta_fuzzy_chk.grid(row=1, column=0, sticky="w", padx=(28, 8), pady=1)
+        ttk.Label(feats, text="仍要求同大小 + 同时长；\n组内 ≤50MB 自动校验内容，超限标注「未校验」",
+                  style="Muted.TLabel", justify="left").grid(
+            row=2, column=0, sticky="w", padx=(28, 8), pady=(0, 4))
+        ttk.Separator(feats, orient="horizontal").grid(row=3, column=0, sticky="ew", padx=8, pady=4)
         self.similar_chk = ttk.Checkbutton(
-            row4, variable=self.similar_var,
-            text="功能二：视频内容对比（揪出相同视频/不同版本）",
+            feats, variable=self.similar_var,
+            text="功能二：视频内容对比（揪出相同视频 / 不同版本）",
         )
-        self.similar_chk.pack(side="left")
+        self.similar_chk.grid(row=4, column=0, sticky="w", padx=8, pady=(1, 1))
         self.dense_chk = ttk.Checkbutton(
-            row4, variable=self.dense_var,
+            feats, variable=self.dense_var,
             text="含合集收录（从长合集里揪小视频，较慢）",
         )
-        self.dense_chk.pack(side="left", padx=(10, 0))
-        ttk.Label(row4, text="抽帧数：").pack(side="left", padx=(12, 2))
-        ttk.Spinbox(row4, from_=4, to=48, width=4, textvariable=self.frames_var).pack(side="left")
-        ttk.Label(row4, text="平均汉明距离 ≤：").pack(side="left", padx=(10, 2))
-        ttk.Spinbox(row4, from_=0, to=32, width=4, textvariable=self.dist_var).pack(side="left")
-        ttk.Label(row4, text="时长容差%：").pack(side="left", padx=(10, 2))
-        ttk.Spinbox(row4, from_=1, to=50, width=4, textvariable=self.dtol_var).pack(side="left")
-        ttk.Label(row4, text="跳过短于(秒)：").pack(side="left", padx=(10, 2))
-        ttk.Spinbox(row4, from_=0, to=600, width=5, textvariable=self.vmin_var).pack(side="left")
+        self.dense_chk.grid(row=5, column=0, sticky="w", padx=(28, 8), pady=1)
 
-        # 第 4b 行：合集收录的抽帧间隔
-        row4b = ttk.Frame(self.root)
-        row4b.pack(fill="x", **pad)
-        ttk.Label(row4b, text="合集抽帧间隔(秒)：").pack(side="left", padx=(0, 2))
-        ttk.Spinbox(row4b, from_=1, to=10, width=4, textvariable=self.dense_interval_var).pack(side="left")
-        ttk.Label(row4b, text="（间隔越小越精确但越慢；合集很长时会自动放大）",
-                  foreground="#666666").pack(side="left", padx=(8, 0))
-
-        # 第 5 行：解码方式（提速 + 降 CPU 占用）
-        row5 = ttk.Frame(self.root)
-        row5.pack(fill="x", **pad)
-        ttk.Label(row5, text="逐帧解码：").pack(side="left")
-        self.decode_box = ttk.Combobox(row5, textvariable=self.decode_var, width=30,
+        # —— 卡片 3：功能二参数 ——
+        params = ttk.LabelFrame(opts, text="比对参数（功能二）")
+        params.grid(row=0, column=2, sticky="new")
+        grid = ttk.Frame(params)
+        grid.grid(row=0, column=0, sticky="w", padx=8, pady=4)
+        labels = (
+            ("抽帧数（4~48）", self.frames_var, 4, 48),
+            ("平均汉明距离 ≤（0~32）", self.dist_var, 0, 32),
+            ("时长容差 %", self.dtol_var, 1, 50),
+            ("跳过短于（秒）", self.vmin_var, 0, 600),
+            ("合集抽帧间隔（秒）", self.dense_interval_var, 1, 10),
+        )
+        for r, (text, var, lo, hi) in enumerate(labels):
+            ttk.Label(grid, text=text, style="Muted.TLabel").grid(
+                row=r, column=0, sticky="w", padx=(0, 8), pady=2)
+            ttk.Spinbox(grid, from_=lo, to=hi, width=5, textvariable=var,
+                        justify="center").grid(row=r, column=1, sticky="w", pady=2)
+        pf = ttk.Frame(params)
+        pf.grid(row=1, column=0, sticky="w", padx=8, pady=(2, 6))
+        ttk.Label(pf, text="逐帧解码", style="Muted.TLabel").pack(side="left", padx=(0, 6))
+        self.decode_box = ttk.Combobox(pf, textvariable=self.decode_var, width=36,
                                        state="readonly",
                                        values=[label for label, _ in DECODE_MODES])
-        self.decode_box.pack(side="left", padx=(2, 8))
-        self.ffmpeg_hint = ttk.Label(row5, text="", foreground="#666666")
-        self.ffmpeg_hint.pack(side="left")
+        self.decode_box.pack(side="left")
+        self.ffmpeg_hint = ttk.Label(params, text="", style="Muted.TLabel", justify="left",
+                                     wraplength=460)
+        self.ffmpeg_hint.grid(row=3, column=0, sticky="w", padx=8, pady=(0, 6))
         ff = find_ffmpeg()
         if ff:
             self.ffmpeg_hint.configure(
-                text=f"已找到 ffmpeg：{os.path.basename(ff)}（顺序解码提速、低优先级不抢前台）")
+                text="已找到 ffmpeg.exe：顺序解码提速、低优先级不抢前台")
         else:
             self.ffmpeg_hint.configure(
                 foreground="#b36b00",
-                text="未找到 ffmpeg.exe：把 ffmpeg.exe 放到本工具同目录可大幅提速并降低 CPU 占用")
+                text="未找到 ffmpeg.exe：把它放到本工具同目录，可大幅提速并降低 CPU 占用")
 
-        # 中间：结果树
-        table = ttk.Frame(self.root)
-        table.pack(fill="both", expand=True, **pad)
+        # ===== 结果区：上方工具条（排序 + 查找），表头可点排序 =====
+        mid = ttk.Frame(wrap)
+        mid.pack(fill="both", expand=True, padx=8, pady=(0, 6))
+
+        toolbar = ttk.Frame(mid)
+        toolbar.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 4))
+        ttk.Label(toolbar, text="排序", style="Muted.TLabel").pack(side="left", padx=(2, 6))
+        sort_box = ttk.Combobox(toolbar, textvariable=self.sort_var, width=17, state="readonly",
+                                values=["大小降序（大 → 小）", "大小升序（小 → 大）"])
+        sort_box.pack(side="left", padx=(0, 16))
+        sort_box.bind("<<ComboboxSelected>>", lambda _e: self.render())
+        ttk.Label(toolbar, text="结果内查找", style="Muted.TLabel").pack(side="left", padx=(0, 6))
+        self.filter_var = tk.StringVar()
+        self.filter_entry = ttk.Entry(toolbar, textvariable=self.filter_var, width=24)
+        self.filter_entry.pack(side="left")
+        self.filter_entry.bind("<KeyRelease>", lambda _e: self.apply_filter())
+        self.filter_entry.bind("<Escape>", lambda _e: (self.filter_var.set(""),
+                                                        self.apply_filter()))
+        ttk.Label(toolbar, text="（命中行标黄；按表头可再排序）",
+                  style="Muted.TLabel").pack(side="left", padx=(8, 0))
+        for text, cmd in reversed([("清空指纹缓存", self.clear_cache),
+                                   ("复制结果", self.copy_report),
+                                   ("导出报告(CSV)", self.export_csv)]):
+            ttk.Button(toolbar, text=text, command=cmd).pack(side="right", padx=(0, 5))
+
         columns = ("size", "bytes", "info", "path")
-        self.tree = ttk.Treeview(table, columns=columns, show="tree headings", selectmode="extended")
-        self.tree.heading("#0", text="文件 / 分组")
-        self.tree.heading("size", text="大小")
-        self.tree.heading("bytes", text="字节数")
-        self.tree.heading("info", text="分辨率/时长/相似度")
-        self.tree.heading("path", text="完整路径")
-        self.tree.column("#0", width=280, minwidth=160)
-        self.tree.column("size", width=95, anchor="e", stretch=False)
-        self.tree.column("bytes", width=115, anchor="e", stretch=False)
-        self.tree.column("info", width=195, anchor="w", stretch=False)
-        self.tree.column("path", width=470, minwidth=200)
+        self.tree = ttk.Treeview(mid, columns=columns, show="tree headings",
+                                 selectmode="extended")
+        self.tree.heading("#0", text="文件 / 分组", anchor="w")
+        self._column_defs = {
+            "size": ("大小", "e"), "bytes": ("字节数", "e"),
+            "info": ("分辨率/时长/相似度", "w"), "path": ("完整路径", "w"),
+        }
+        for cid, (text, anchor) in self._column_defs.items():
+            self.tree.heading(cid, text=text, anchor=anchor,
+                              command=lambda c=cid: self.sort_by_column(c))
+        self.tree.column("#0", width=480, minwidth=200)
+        self.tree.column("size", width=92, anchor="e", stretch=False)
+        self.tree.column("bytes", width=110, anchor="e", stretch=False)
+        self.tree.column("info", width=230, anchor="w", stretch=False)
+        self.tree.column("path", width=480, minwidth=200)
 
-        vsb = ttk.Scrollbar(table, orient="vertical", command=self.tree.yview)
-        hsb = ttk.Scrollbar(table, orient="horizontal", command=self.tree.xview)
+        vsb = ttk.Scrollbar(mid, orient="vertical", command=self.tree.yview)
+        hsb = ttk.Scrollbar(mid, orient="horizontal", command=self.tree.xview)
         self.tree.configure(yscrollcommand=vsb.set, xscrollcommand=hsb.set)
-        self.tree.grid(row=0, column=0, sticky="nsew")
-        vsb.grid(row=0, column=1, sticky="ns")
-        hsb.grid(row=1, column=0, sticky="ew")
-        table.rowconfigure(0, weight=1)
-        table.columnconfigure(0, weight=1)
+        self.tree.grid(row=1, column=0, sticky="nsew")
+        vsb.grid(row=1, column=1, sticky="ns")
+        hsb.grid(row=2, column=0, sticky="ew")
+        mid.rowconfigure(1, weight=1)
+        mid.columnconfigure(0, weight=1)
 
-        self.tree.tag_configure("section", background="#d9e7ff", font=("Microsoft YaHei UI", 10, "bold"))
-        self.tree.tag_configure("group", background="#eef4ff", font=("Microsoft YaHei UI", 9, "bold"))
-        self.tree.tag_configure("file", foreground="#10304f")
-        self.tree.tag_configure("file_alt", background="#fafafa", foreground="#10304f")
+        self.tree.tag_configure("section", background="#dce9ff",
+                                font=("Microsoft YaHei UI", 10, "bold"), foreground="#14315c")
+        self.tree.tag_configure("group", background="#eef4ff",
+                                font=("Microsoft YaHei UI", 9, "bold"), foreground="#22406b")
+        self.tree.tag_configure("file", foreground="#1f2d3d")
+        self.tree.tag_configure("file_alt", background="#f7f9fc", foreground="#1f2d3d")
+        self.tree.tag_configure("matched", background="#fff4c2")
+        self.tree.tag_configure("dim", foreground="#9aa3ad")
 
         self.tree.bind("<Double-1>", self.on_double_click)
         self.tree.bind("<Button-3>", self.on_right_click)
         self.tree.bind("<<TreeviewOpen>>", self._on_tree_open)   # 懒加载的触发点
+        self.tree.bind("<Prior>", self._key_expand)
+        self.tree.bind("<Next>", self._key_expand)
+        self.tree.bind("<Delete>", lambda _e: self.menu_delete())
+        self.tree.bind("<Return>", lambda _e: self.menu_open())
+
+        self._sort_col = None
+        self._sort_desc = True
+        self._base_tags: dict[str, tuple] = {}     # 节点 -> 原始 tag（过滤/排序后恢复用）
 
         self.menu = tk.Menu(self.root, tearoff=0)
         self.menu.add_command(label="打开文件", command=self.menu_open)
         self.menu.add_command(label="打开所在文件夹", command=self.menu_reveal)
         self.menu.add_separator()
-        self.menu.add_command(label="复制该文件路径", command=self.menu_copy_path)
-        self.menu.add_command(label="复制所选文件的全部路径", command=self.menu_copy_all)
+        self.menu.add_command(label="复制路径（可多选 / 选中整组，Ctrl+C）", command=self.menu_copy_path)
         self.menu.add_separator()
-        self.menu.add_command(label="删除该文件（移到回收站）", command=self.menu_delete)
+        self.menu.add_command(label="删除所选（移到回收站，可多选 / 整组）",
+                              command=self.menu_delete)
+        self.tree.bind("<Control-c>", self._key_copy)
+        self.tree.bind("<Control-C>", self._key_copy)
 
-        # 底部：状态 + 进度 + 导出
-        bottom = ttk.Frame(self.root)
-        bottom.pack(fill="x", **pad)
-        ttk.Label(bottom, textvariable=self.status_var, anchor="w").pack(
-            side="left", fill="x", expand=True
-        )
-        self.progress = ttk.Progressbar(bottom, mode="indeterminate", length=180)
-        self.progress.pack(side="left", padx=8)
-        ttk.Button(bottom, text="导出报告(CSV)", command=self.export_csv).pack(side="left", padx=4)
-        ttk.Button(bottom, text="复制结果", command=self.copy_report).pack(side="left")
-        ttk.Button(bottom, text="清空指纹缓存", command=self.clear_cache).pack(side="left", padx=4)
+        # ===== 底部：状态文字 + 进度 =====
+        bottom = ttk.Frame(wrap)
+        bottom.pack(fill="x", padx=0, pady=(0, 4))
+        self.progress = ttk.Progressbar(bottom, mode="determinate", length=200, maximum=100,
+                                        value=0)
+        self.progress.pack(side="right", padx=(8, 10))
+        self.pct_var = tk.StringVar(value="")
+        ttk.Label(bottom, textvariable=self.pct_var, style="Muted.TLabel",
+                  width=5, anchor="e").pack(side="right")
+        ttk.Label(bottom, textvariable=self.status_var, anchor="w", justify="left",
+                  style="Muted.TLabel", wraplength=1000).pack(side="left", fill="x",
+                                                              expand=True, padx=(6, 8))
 
-        # 提示
+        # 提示（挂在 wrap 里：root 默认底色是系统灰，与卡片区会有色差）
         tip = ttk.Label(
-            self.root,
-            text="提示：双击某一行可打开所在文件夹；右键可打开文件 / 复制路径 / 删除。删除会先征求确认（Windows 下移入回收站）。"
-                 "相似视频只读取视频抽帧，不会改动文件；分析结果会缓存，第二次检查同一批视频快得多。",
-            foreground="#666666",
+            wrap,
+            text="提示：双击行打开文件；右键可打开所在文件夹 / 复制路径 / 删除（移入回收站，先确认）；"
+                 "点表头排序，「结果内查找」过滤；Ctrl+C 复制，Delete 删除，PageUp/PageDown 整组展开。",
+            style="Muted.TLabel", justify="left",
         )
-        tip.pack(fill="x", padx=8, pady=(0, 6))
+        tip.pack(fill="x", padx=8, pady=(0, 8))
+
+    # ---------------- 表现层小工具（列排序 / 过滤 / 键盘展开） ----------------
+    def sort_by_column(self, col: str) -> None:
+        """点表头按该列给「文件行」排序。组/分区节点留在原位，只有其中没有孩子的文件行按列重排——
+        既给了「哪个该留」最需要的排序视角（大小/字节/路径），又不动树形层级。"""
+        self._reset_headings()
+        if self._sort_col == col:
+            self._sort_desc = not self._sort_desc
+        else:
+            self._sort_col, self._sort_desc = col, True
+        key = "bytes" if col in ("size", "bytes") else col   # 大小列按字节数排（数值序）
+        cols = ("size", "bytes", "info", "path")
+
+        def sortval(node):
+            vals = self.tree.item(node, "values")
+            raw = vals[cols.index(key)] if len(vals) > cols.index(key) else ""
+            if key == "bytes":
+                try:
+                    return (0, int(str(raw).replace(",", "")))
+                except ValueError:
+                    return (0, 0)
+            return (1, str(raw).casefold())
+
+        def walk(node):
+            kids = list(self.tree.get_children(node))
+            for k in kids:
+                walk(k)
+            if len(kids) < 2:
+                return
+            leaves = [c for c in kids if not self.tree.get_children(c)]
+            if len(leaves) > 1:
+                leaves.sort(key=sortval, reverse=self._sort_desc)
+                groups = [c for c in kids if self.tree.get_children(c)]
+                for pos, child in enumerate(groups + leaves):
+                    self.tree.move(child, node, pos)
+
+        walk("")
+        arrow = " ▼" if self._sort_desc else " ▲"
+        text, anchor = self._column_defs[col]
+        self.tree.heading(col, text=text + arrow, anchor=anchor)
+
+    def _reset_headings(self) -> None:
+        for cid, (text, anchor) in self._column_defs.items():
+            self.tree.heading(cid, text=text, anchor=anchor)
+
+    def apply_filter(self) -> None:
+        """「结果内查找」：文件行的文件名或完整路径含关键字 → 标黄并展开父链，
+        不含 → 变灰（保留，上下文不丢）；组/分区标题行原样。清空输入框全部恢复。"""
+        needle = self.filter_var.get().strip().casefold()
+        hits = []
+        for node, meta in list(self.group_meta.items()):
+            if len(meta) != 3:                        # 只看文件行
+                continue
+            if not self.tree.exists(node):
+                continue
+            if not needle:
+                self.tree.item(node, tags=self._base_tags.get(node, ("file",)))
+                continue
+            vals = self.tree.item(node, "values")
+            hay = (self.tree.item(node, "text") + " "
+                   + str(vals[-1] if vals else "")).casefold()
+            if needle in hay:
+                self.tree.item(node, tags=("file", "matched"))
+                hits.append(node)
+                p = self.tree.parent(node)
+                while p:
+                    self.tree.item(p, open=True)
+                    p = self.tree.parent(p)
+            else:
+                self.tree.item(node, tags=("file", "dim"))
+        if hits:
+            self.tree.see(hits[0])
+
+    def _record_children(self, node: str) -> None:
+        """懒加载补插文件行后，把这些行的原始 tag 记下来（过滤清空时要能恢复斑马纹）。"""
+        for child in self.tree.get_children(node):
+            self._base_tags[child] = tuple(self.tree.item(child, "tags"))
+
+    def _snapshot_tree(self) -> None:
+        """render 填完树之后调用：记下每个节点的原始 tag，供列排序 / 过滤清空时恢复。"""
+        self._base_tags = {}
+
+        def walk(node):
+            for child in self.tree.get_children(node):
+                self._base_tags[child] = tuple(self.tree.item(child, "tags"))
+                walk(child)
+
+        walk("")
+
+    def _key_expand(self, _event=None) -> str:
+        """PageUp/PageDown 到某个折叠的组时，补载并真正展开它的文件行
+        （懒加载的键盘入口；只补插不展开的话，用户看不到刚加载的行）。"""
+        node = self.tree.focus()
+        if node and node in self._lazy_nodes:
+            fill = self._lazy_nodes.pop(node)
+            fill()
+            self._record_children(node)
+            self.tree.item(node, open=True)
+        return ""
+
+    def _key_copy(self, _event=None) -> str:
+        """Ctrl+C：复制选中行（文件或整组）的全部路径到剪贴板。"""
+        self.menu_copy_path()
+        return "break"
 
     # ---------------- 扫描流程 ----------------
+    _STAGES = (                       # (阶段名, 权重)：按典型耗时分配整段扫描的比重，合计 100
+        ("遍历", 8), ("功能一", 10), ("内容", 20), ("同名", 5), ("抽帧", 40), ("比对", 17),
+    )
+    # 进度消息 → 阶段：越具体越靠前，命中即停（"正在比对内容" 属内容哈希，不是最后的候选比对）
+    _ROUTES = (
+        ("功能一：读取容器信息", "功能一"),
+        ("正在校验同名文件的内容", "同名"),
+        ("正在校验完整内容", "内容"),
+        ("正在比对内容", "内容"),
+        ("正在抽帧分析", "抽帧"),
+        ("正在逐帧抽帧分析", "抽帧"),
+        ("已停止抽帧", "抽帧"),
+        ("正在比对包含", "比对"),
+        ("正在比对", "比对"),
+    )
+
+    def _track_progress(self, msg: str) -> None:
+        """把「正在抽帧分析… 12/150」这类阶段计数换算成整段扫描的百分比。
+        识别不出「done/total」或归属不到阶段就退回跑马灯——绝不显示假百分比。"""
+        found = re.search(r"(\d[\d,]*)\s*/\s*(\d[\d,]*)", msg)
+        stage = None
+        if found:
+            for prefix_text, key in self._ROUTES:
+                if prefix_text in msg:
+                    stage = key
+                    break
+        if stage is None:
+            self.progress.config(mode="indeterminate")
+            self.pct_var.set("")
+            return
+        done, total = (int(x.replace(",", "")) for x in found.groups())
+        if total <= 0 or done > total:
+            self.progress.config(mode="indeterminate")
+            self.pct_var.set("")
+            return
+        stage_idx = next(i for i, (k, _w) in enumerate(self._STAGES) if k == stage)
+        before = sum(w for i, (_k, w) in enumerate(self._STAGES) if i < stage_idx)
+        weight = self._STAGES[stage_idx][1]
+        pct = int(before + weight * done / total)
+        self.progress.config(mode="determinate")
+        self.progress["value"] = max(0.0, min(100.0, pct))
+        self.pct_var.set(f"{pct}%")
+
     def choose_folder(self) -> None:
         folder = filedialog.askdirectory(title="选择要扫描的文件夹")
         if folder:
@@ -2349,10 +2561,13 @@ class App:
         self.result = None
         self.group_meta.clear()
         self.tree.delete(*self.tree.get_children())
+        self.filter_var.set("")
         self.stop_event.clear()
         self.btn_start.configure(state="disabled")
         self.btn_stop.configure(state="normal")
+        self.progress.config(mode="indeterminate")
         self.progress.start(25)
+        self.pct_var.set("")
         self.status_var.set("正在扫描…")
 
         args = dict(
@@ -2405,6 +2620,7 @@ class App:
                         if self.stop_event.is_set():
                             continue
                         self.status_var.set(payload)
+                        self._track_progress(payload)
                     elif kind == "partial":
                         # 功能一的阶段结果：先把三同分组画出来，进度条继续跑功能二
                         self.result = payload
@@ -2426,6 +2642,9 @@ class App:
 
     def finish_controls(self) -> None:
         self.progress.stop()
+        # 切回确定模式并归零：跑马灯 stop() 会残留一格绿色，归零后干净
+        self.progress.config(mode="determinate", value=0)
+        self.pct_var.set("")
         self.btn_start.configure(state="normal")
         self.btn_stop.configure(state="disabled")
 
@@ -2559,6 +2778,9 @@ class App:
                               "（导出报告不受影响，始终完整）")
         else:
             self.lazy_note = ""
+        self._snapshot_tree()
+        if self.filter_var.get().strip():
+            self.apply_filter()
 
     def _hardlink_paths(self, group) -> set:
         """组内「互为硬链接」的路径：同一份数据的多个名字，删一个不释放空间。"""
@@ -2711,6 +2933,7 @@ class App:
         fill = self._lazy_nodes.pop(node, None)
         if fill is not None:
             fill()
+            self._record_children(node)
 
     def _paths_of(self, item) -> list[str]:
         meta = self.group_meta.get(item)
@@ -2724,6 +2947,7 @@ class App:
         fill = self._lazy_nodes.pop(item, None)
         if fill is not None:
             fill()
+            self._record_children(item)
         paths = []
         for child in self.tree.get_children(item):
             paths.extend(self._paths_of(child))
@@ -2780,9 +3004,6 @@ class App:
             self.root.clipboard_clear()
             self.root.clipboard_append("\n".join(paths))
             self.status_var.set(f"已复制 {len(paths)} 条路径")
-
-    def menu_copy_all(self) -> None:
-        self.menu_copy_path()
 
     def menu_delete(self) -> None:
         paths = self._selected_paths()
@@ -3035,7 +3256,7 @@ def main() -> int:
         print(APP_VERSION)
         return 0
     if len(sys.argv) > 1 and sys.argv[1] == "--selftest":
-        # 第 2 个参数是文件夹；后面可能还有 --dense 之类的开关，不能被当成路径
+        # 第 2 个参数是文件夹；后面可能还有 --contain / --fuzzy 之类的开关，不能被当成路径
         folder = "."
         for arg in sys.argv[2:]:
             if not arg.startswith("--"):
