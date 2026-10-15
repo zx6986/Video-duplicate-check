@@ -55,11 +55,14 @@ if sys.platform == "win32":  # 让窗口在高分屏上不发虚
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
-APP_TITLE = "视频重复对比工具 v0.2.0"
-APP_VERSION = "0.2.0"
+APP_TITLE = "视频重复对比工具 v0.2.1"
+APP_VERSION = "0.2.1"
 CHUNK_SIZE = 4 * 1024 * 1024        # 哈希读取块加大到 4MB：大文件少 4 倍系统调用，磁盘更友好
 HEAD_LIMIT = 128 * 1024             # 第一轮只读文件头 128KB 做快速比对
 UNITS = ["B", "KB", "MB", "GB", "TB", "PB"]
+FUZZY_MIN_STEM = 5                  # 「名字近似」要求词干至少 5 个字符：4 字符及以下的
+                                    # 前缀（cum、abc…）太短，命中面太宽会把不同素材
+                                    # 串成一组，宁缺毋滥。
 # 结果组数超过这个数就改成「展开才加载子行」。一次性往 Treeview 插上万行会把
 # 主线程卡住好几秒（界面假死），而大多数时候用户只会点开其中几组。
 LAZY_GROUP_LIMIT = 60
@@ -141,6 +144,50 @@ def name_key(name: str, ignore_ext: bool) -> str:
     if ignore_ext:
         name = os.path.splitext(name)[0]
     return name.casefold()
+
+
+def fuzzy_name_clusters(stems: list[str], min_stem: int = FUZZY_MIN_STEM) -> list[list[int]]:
+    """「名字近似」聚类：入参是词干（去扩展名 + casefold），返回下标簇。
+
+    规则：**一方词干是另一方词干的前缀**（前缀长度 ≥min_stem）即连成一簇。
+    针对的命名习惯：同一素材被别的程序加工后在名字尾部追加字符，
+    例如 `cumkey.mp4` 与 `cumkeysfm.mp4`——精确同名会漏掉这种「名字缺了一点」。
+
+    太短的词干（<min_stem，默认 5 个字符）不做前缀：`cum`、`abc` 这类命中面太宽，
+    会把不同素材串成一组；长度门槛只卡「当前缀的人」，被匹配的一方想多长都行。
+    等长的不同词干不可能互为前缀，跳过。词干完全相等也不在这里合并——
+    那是精确同名的活，调用方会先按精确键分组。
+
+    实现按字典序排序：以 s 为前缀的串在排序后紧接在 s 后面连续出现，
+    所以每个 s 只需向后扫到第一个不以它开头的为止（桶内通常就几个到几十个名字，
+    最坏也远好于两两比对的 O(n²)）。
+    """
+    order = sorted(range(len(stems)), key=lambda i: stems[i])
+    ordered = [stems[i] for i in order]
+    parent = list(range(len(stems)))
+
+    def find(i: int) -> int:
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+
+    for pos, i in enumerate(order):
+        s = stems[i]
+        if len(s) < min_stem:
+            continue
+        j = pos + 1
+        # 以 s 开头的词干在排序后紧接在 s 后面连续出现，扫到第一个不开头的为止。
+        # 完全等于 s 的也要连进来（同一个词干不同扩展名：cumkey.mp4 / cumkey.avi）。
+        while j < len(order) and ordered[j].startswith(s):
+            ra, rb = find(i), find(order[j])
+            if ra != rb:
+                parent[rb] = ra
+            j += 1
+    clusters: dict[int, list[int]] = defaultdict(list)
+    for i in range(len(stems)):
+        clusters[find(i)].append(i)
+    return [idx for idx in clusters.values() if len(idx) >= 2]
 
 
 def csv_safe(value):
@@ -1548,6 +1595,10 @@ def prune_result(res: "ScanResult", removed: set) -> "ScanResult":
                 # 按剩余成员如实重算：原来「全同」删一个仍全同；
                 # 原来「不同」删掉唯一的异类后，剩下的可能恰好相同。
                 g2["verified"] = "identical" if len(digs) == 1 else "different"
+        if g.get("approx"):
+            # 近似组删人后，「前缀」标签取剩余成员里最短的词干，保持与实际一致
+            g2["approx"] = min(os.path.splitext(os.path.basename(p))[0].casefold()
+                               for p in paths)
         new_meta.append(g2)
     res.meta_groups = new_meta
     for p in list(removed):
@@ -1629,6 +1680,7 @@ def scan_folder(
     need_content: bool = True,
     need_name: bool = True,
     need_meta: bool = False,
+    need_meta_fuzzy: bool = False,
     need_similar: bool = False,
     video_frames: int = DEFAULT_FRAMES,
     video_threshold: float = DEFAULT_DIST,
@@ -1780,13 +1832,42 @@ def scan_folder(
                         continue               # 时长读不出的不参与，交给通用查重/功能二
                     by_key[(name_key(item[2], ignore_ext), item[1],
                             int(round(meta["dur"])))].append(item[0])
-                for (nk, size, dur), paths in by_key.items():
-                    if len(paths) < 2:
-                        continue
-                    paths.sort()               # 路径定序：组内顺序不随线程完成顺序抖动
-                    group = {"name": os.path.basename(paths[0]),
-                             "size": size, "dur": float(dur), "paths": paths,
-                             "verified": "unchecked"}
+
+                # 「名字近似」档（need_meta_fuzzy）：名字差了一点（尾部被加工具追加了字符，
+                # 如 cumkey.mp4 / cumkeysfm.mp4）时，只要**字节大小和整秒时长仍相同**，
+                # 且一方词干是另一方词干的前缀，就并进同一组。
+                # 已经在精确同名组里的人不再参与：一个文件只进一个三同组，剪枝才简单。
+                # 词干 = 原始文件名去扩展名 + casefold（不看扩展名：改名常连扩展名一起换）。
+                approx_groups: list[dict] = []
+                if need_meta_fuzzy:
+                    pool: dict[tuple, list] = defaultdict(list)   # (大小,时长) -> [(词干, 路径)]
+                    for (nk, size, dur), paths in by_key.items():
+                        if len(paths) >= 2:
+                            continue
+                        stem = os.path.splitext(os.path.basename(paths[0]))[0].casefold()
+                        pool[(size, dur)].append((stem, paths[0]))
+                    for (size, dur), entries in pool.items():
+                        if len(entries) < 2:
+                            continue
+                        stems = [e[0] for e in entries]
+                        for idx in fuzzy_name_clusters(stems):
+                            paths = sorted(entries[j][1] for j in idx)
+                            prefix = min((stems[j] for j in idx), key=len)
+                            approx_groups.append({"name": os.path.basename(paths[0]),
+                                                  "size": size, "dur": float(dur),
+                                                  "paths": paths, "verified": "unchecked",
+                                                  "approx": prefix})
+
+                # 精确三同组 + 名字近似组（勾选了才有）一起走同一套内容校验
+                pending_groups = [
+                    {"name": os.path.basename(min(paths)), "size": size, "dur": float(dur),
+                     "paths": sorted(paths), "verified": "unchecked"}
+                    for (nk, size, dur), paths in by_key.items() if len(paths) >= 2
+                ]
+                pending_groups.extend(approx_groups)
+                for group in pending_groups:
+                    paths = group["paths"]
+                    size = group["size"]
                     # ≤NAME_HASH_LIMIT 才自动校验内容：宁可如实标注「未校验」，
                     # 也不为了几行标注把整套大素材重读一遍。
                     if size <= NAME_HASH_LIMIT and not result.stopped:
@@ -1816,8 +1897,10 @@ def scan_folder(
                     n_diff = sum(1 for g in result.meta_groups
                                  if g["verified"] == "different")
                     result.phase = "功能一完成"
+                    n_apx = sum(1 for g in result.meta_groups if g.get("approx"))
                     emit(f"功能一：三同 {len(result.meta_groups)} 组"
-                         f"（内容确认相同 {n_ident} 组、内容不同→建议功能二进一步比对 {n_diff} 组"
+                         + (f"（其中名字近似 {n_apx} 组）" if n_apx else "")
+                         + f"（内容确认相同 {n_ident} 组、内容不同→建议功能二进一步比对 {n_diff} 组"
                          + (f"，{reused_m:,} 个视频复用缓存元数据" if reused_m else "") + "）")
                     if partial is not None:
                         result.seconds = time.time() - t0
@@ -2020,6 +2103,8 @@ class App:
         self.name_var = tk.BooleanVar(value=True)
         # 功能一 / 功能二：默认全开，勾选「合集收录」后功能二顺带做包含定位
         self.meta_var = tk.BooleanVar(value=True)
+        # 「名字近似」放宽档默认关：精确同名才是三同的口径，这一档按需求可选
+        self.meta_fuzzy_var = tk.BooleanVar(value=False)
         self.similar_var = tk.BooleanVar(value=True)
         self.frames_var = tk.StringVar(value=str(DEFAULT_FRAMES))
         self.dist_var = tk.StringVar(value=str(int(DEFAULT_DIST)))
@@ -2035,9 +2120,10 @@ class App:
         # 没有 OpenCV 就禁用功能一/功能二（它们都要读视频容器），通用查重照常
         self.cv2_available = load_cv2() is not None
         if not self.cv2_available:
-            for chk in (self.meta_chk, self.similar_chk, self.dense_chk):
+            for chk in (self.meta_chk, self.meta_fuzzy_chk, self.similar_chk, self.dense_chk):
                 chk.configure(state="disabled")
             self.meta_var.set(False)
+            self.meta_fuzzy_var.set(False)
             self.similar_var.set(False)
             self.dense_var.set(False)
             self.status_var.set("提示：未检测到 OpenCV（cv2），功能一「元数据三同」与功能二「视频内容对比」已禁用；"
@@ -2097,6 +2183,11 @@ class App:
             text="功能一：名字+大小+时长 三同（只读容器信息，秒级出结果并先显示）",
         )
         self.meta_chk.pack(side="left")
+        self.meta_fuzzy_chk = ttk.Checkbutton(
+            row3, variable=self.meta_fuzzy_var,
+            text="允许名字差一点（前缀相同，如 cumkey / cumkeysfm；仍要求同大小+同时长）",
+        )
+        self.meta_fuzzy_chk.pack(side="left", padx=(10, 0))
         ttk.Label(row3, text="组内自动校验内容 ≤50MB（超限标注「未校验」）",
                   foreground="#666666").pack(side="left", padx=(12, 0))
 
@@ -2272,6 +2363,8 @@ class App:
             need_content=self.dup_var.get(),
             need_name=self.name_var.get(),
             need_meta=self.meta_var.get() and self.cv2_available,
+            need_meta_fuzzy=(self.meta_fuzzy_var.get() and self.meta_var.get()
+                             and self.cv2_available),
             need_similar=(self.similar_var.get() or self.dense_var.get()) and self.cv2_available,
             video_frames=self._num(self.frames_var, DEFAULT_FRAMES, 4, 48),
             video_threshold=float(self._num(self.dist_var, DEFAULT_DIST, 0, 32)),
@@ -2352,7 +2445,10 @@ class App:
                     f"不同版本 {n_df}" if n_df else "",
                     f"未校验 {n_uc}" if n_uc else ""]
             desc = " / ".join(x for x in desc if x)
-            parts.append(f"功能一（名字+大小+时长三同）{len(res.meta_groups)} 组（{desc}）")
+            n_apx = sum(1 for g in res.meta_groups if g.get("approx"))
+            parts.append(f"功能一（名字+大小+时长三同）{len(res.meta_groups)} 组"
+                         + (f"（含名字近似 {n_apx} 组）" if n_apx else "")
+                         + f"（{desc}）")
         elif self.meta_var.get() and res.phase.startswith("功能一"):
             parts.append(res.phase)
         if res.content_groups:
@@ -2413,9 +2509,11 @@ class App:
 
         if res.meta_groups:
             secs = sum(len(g["paths"]) for g in res.meta_groups)
+            n_apx = sum(1 for g in res.meta_groups if g.get("approx"))
             sec = self.tree.insert(
                 "", "end", text=f"■ 功能一 · 名字+大小+时长 三同（{len(res.meta_groups)} 组，"
-                                f"{secs} 个文件）",
+                                f"{secs} 个文件"
+                                + (f"，其中名字近似 {n_apx} 组" if n_apx else "") + "）",
                 values=("", "", "", ""), open=show_all, tags=("section",),
             )
             groups = sorted(res.meta_groups, key=lambda g: (sgn * g["size"], g["paths"][0]))
@@ -2516,8 +2614,11 @@ class App:
         verdict = {"identical": "逐字节相同，可放心只留一个",
                    "different": "内容不同（重编码/不同版本）→ 用功能二判断是否同一内容",
                    "unchecked": f"超过 {human_size(NAME_HASH_LIMIT)}，未校验内容"}
+        apx = group.get("approx")
         title = (f"第 {index} 组 · {len(paths)} 个文件 · 各 {human_size(size)} · "
-                 f"时长 {mmss(dur)}　·　{verdict.get(group['verified'], '')}")
+                 f"时长 {mmss(dur)}"
+                 + (f"　·　名字近似（前缀「{apx}」）" if apx else "")
+                 + f"　·　{verdict.get(group['verified'], '')}")
         node = self.tree.insert(
             parent, "end", text=title,
             values=(human_size(size), f"{size:,}", f"时长 {mmss(dur)}", ""),
@@ -2769,7 +2870,9 @@ class App:
         msign = -1 if mdesc else 1
         for i, group in enumerate(sorted(res.meta_groups,
                                          key=lambda g: (msign * g["size"], g["paths"][0])), 1):
-            note = f"三同（时长 {mmss(group['dur'])}）| {verdict.get(group['verified'], '')}"
+            apx = group.get("approx")
+            head = f"三同·名字近似（前缀「{apx}」）" if apx else "三同"
+            note = f"{head}（时长 {mmss(group['dur'])}）| {verdict.get(group['verified'], '')}"
             for path in group["paths"]:
                 rows.append(("功能一·三同", i, os.path.basename(path),
                              human_size(group["size"]), group["size"], note, path))
@@ -2861,6 +2964,8 @@ def selftest(folder: str) -> int:
         pass
     # --contain（旧名 --dense 仍然可用）开启功能二的合集收录
     dense = "--contain" in sys.argv or "--dense" in sys.argv
+    # --fuzzy 开启功能一的「名字近似」档
+    fuzzy = "--fuzzy" in sys.argv
     dmode = "auto"
     for a in sys.argv:
         if a.startswith("--decode="):
@@ -2869,6 +2974,7 @@ def selftest(folder: str) -> int:
         dmode = "auto"
     res = scan_folder(folder, include_sub=True, min_size=1, need_content=True,
                       need_name=True, need_meta=True, need_similar=True,
+                      need_meta_fuzzy=fuzzy,
                       video_contain=dense, video_dense_interval=2.0,
                       video_decode_mode=dmode,
                       status=lambda msg: print("  ·", msg))
@@ -2877,8 +2983,10 @@ def selftest(folder: str) -> int:
     for i, group in enumerate(res.meta_groups, 1):
         vlab = {"identical": "逐字节相同", "different": "内容不同",
                 "unchecked": "未校验"}[group["verified"]]
+        apx = group.get("approx")
+        tag = f"名字近似「{apx}」" if apx else "精确同名"
         print(f"  [三同] 第 {i} 组，{len(group['paths'])} 个 · {human_size(group['size'])}"
-              f" · 时长 {mmss(group['dur'])} · {vlab}")
+              f" · 时长 {mmss(group['dur'])} · {tag} · {vlab}")
         for path in group["paths"]:
             print(f"      {path}")
     print(f"内容重复组: {len(res.content_groups)}   可清理: {human_size(res.wasted_bytes)}")

@@ -625,6 +625,150 @@ class MetaGroupSyntheticTest(unittest.TestCase):
         # 这里考察的是分组键的时长分量：同名的两个文件才组一组
         self.assertEqual(res.meta_groups, [], "名字不同不该进三同组")
 
+    def _fuzzy_scan(self, names, dur=20.0, blob=b"x" * 2048, fuzzy=True, ignore_ext=False):
+        """把同一份字节按 names 写到各子目录，跑功能一（可选开「名字近似」）。"""
+        d = temp_dir()
+        self.addCleanup(rm_rf, d)
+        for sub, nm in zip("abcdefgh", names):
+            os.makedirs(os.path.join(d, sub), exist_ok=True)
+            with open(os.path.join(d, sub, nm), "wb") as fh:
+                fh.write(blob)
+        meta = {"dur": dur, "w": 1920, "h": 1080, "fps": 30, "codec": "h264"}
+        real = m.read_video_meta
+        m.read_video_meta = lambda path, *a, **k: meta
+        try:
+            return m.scan_folder(d, include_sub=True, min_size=1, need_content=False,
+                                 need_name=False, need_meta=True, need_similar=False,
+                                 need_meta_fuzzy=fuzzy, ignore_ext=ignore_ext)
+        finally:
+            m.read_video_meta = real
+
+    def test_fuzzy_off_does_not_group_prefix_names(self):
+        """用户场景关掉近似档：cumkey / cumkeysfm 名字不同 → 三同 0 组（精确档口径不变）。"""
+        res = self._fuzzy_scan(["cumkey.mp4", "cumkeysfm.mp4"], fuzzy=False)
+        self.assertEqual(res.meta_groups, [])
+
+    def test_fuzzy_groups_prefix_names(self):
+        """开近似档：前缀相同 + 同大小 + 同时长 → 并成一组，标 approx 并自动校验。"""
+        res = self._fuzzy_scan(["cumkey.mp4", "cumkeysfm.mp4"])
+        self.assertEqual(len(res.meta_groups), 1)
+        g = res.meta_groups[0]
+        self.assertEqual(g["approx"], "cumkey")
+        self.assertEqual(g["verified"], "identical")     # 逐字节相同，自动校验确认
+        self.assertEqual(len(g["paths"]), 2)
+
+    def test_fuzzy_requires_same_size(self):
+        """近似档硬条件：名字前缀相同但大小不同 → 不组（避免把不同素材串一组）。"""
+        res = self._fuzzy_scan(["cumkey.mp4", "cumkeysfm.mp4"],
+                               blob=b"x" * 2048)
+        self.assertEqual(len(res.meta_groups), 1)
+        # 换一份大小不同的：两个文件字节数不一样
+        d2 = temp_dir()
+        self.addCleanup(rm_rf, d2)
+        os.makedirs(os.path.join(d2, "a"))
+        os.makedirs(os.path.join(d2, "b"))
+        with open(os.path.join(d2, "a", "cumkey.mp4"), "wb") as fh:
+            fh.write(b"x" * 2048)
+        with open(os.path.join(d2, "b", "cumkeysfm.mp4"), "wb") as fh:
+            fh.write(b"y" * 3000)                        # 名字是前缀，但大小不同
+        real = m.read_video_meta
+        m.read_video_meta = lambda path, *a, **k: {"dur": 20.0, "w": 1920, "h": 1080}
+        try:
+            res2 = m.scan_folder(d2, include_sub=True, min_size=1, need_content=False,
+                                 need_name=False, need_meta=True, need_similar=False,
+                                 need_meta_fuzzy=True)
+        finally:
+            m.read_video_meta = real
+        self.assertEqual(res2.meta_groups, [])
+
+    def test_fuzzy_requires_same_duration(self):
+        """近似档硬条件：前缀相同、大小相同，但时长差得明显 → 不组。"""
+        d = temp_dir()
+        self.addCleanup(rm_rf, d)
+        metas = {}
+        for sub, nm, dur in (("a", "cumkey.mp4", 20.0), ("b", "cumkeysfm.mp4", 55.0)):
+            os.makedirs(os.path.join(d, sub), exist_ok=True)
+            p = os.path.join(d, sub, nm)
+            with open(p, "wb") as fh:
+                fh.write(b"x" * 2048)
+            metas[p] = {"dur": dur, "w": 1920, "h": 1080}
+        real = m.read_video_meta
+        m.read_video_meta = lambda path, *a, **k: metas[path]
+        try:
+            res = m.scan_folder(d, include_sub=True, min_size=1, need_content=False,
+                                need_name=False, need_meta=True, need_similar=False,
+                                need_meta_fuzzy=True)
+        finally:
+            m.read_video_meta = real
+        self.assertEqual(res.meta_groups, [])
+
+    def test_fuzzy_short_prefix_not_matched(self):
+        """前缀太短（<5 字符）不放宽：cum / cumkeysfm 大小时长相同也不组，防误报。"""
+        res = self._fuzzy_scan(["cum.mp4", "cumkeysfm.mp4"])
+        self.assertEqual(res.meta_groups, [])
+
+    def test_fuzzy_unrelated_names_not_grouped(self):
+        """词干互不为前缀的两个名字即使同大小同长也不组。"""
+        res = self._fuzzy_scan(["holiday.mp4", "weekendtrip.mp4"])
+        self.assertEqual(res.meta_groups, [])
+
+    def test_fuzzy_three_way_chain(self):
+        """一条前缀链 cumkey / cumkeysfm / cumkeysfmhd 三个都并进同一组。"""
+        res = self._fuzzy_scan(["cumkey.mp4", "cumkeysfm.mp4", "cumkeysfmhd.mp4"])
+        self.assertEqual(len(res.meta_groups), 1)
+        self.assertEqual(len(res.meta_groups[0]["paths"]), 3)
+        self.assertEqual(res.meta_groups[0]["approx"], "cumkey")
+
+    def test_fuzzy_does_not_duplicate_exact_group(self):
+        """已在精确同名组里的文件不再进近似组（一个文件只进一个三同组）。"""
+        res = self._fuzzy_scan(["cumkey.mp4", "cumkey.mp4", "cumkeysfm.mp4"])
+        # a、b 都是 cumkey.mp4（精确同名，内容相同）→ 精确组；c 前缀近似 cumkey
+        # 精确组已把 cumkey 占走，近似档只该看「没进精确组的人」，
+        # 所以 cumkeysfm 落单，近似组不成立。
+        self.assertEqual(len(res.meta_groups), 1)
+        self.assertEqual(res.meta_groups[0].get("approx"), None)
+        self.assertEqual(len(res.meta_groups[0]["paths"]), 2)
+
+    def test_fuzzy_same_stem_different_ext(self):
+        """同词干不同扩展名（cumkey.mp4 / cumkey.avi）：忽略扩展名时是精确同名，
+        不忽略扩展名时由近似档按同词干并组。"""
+        res = self._fuzzy_scan(["cumkey.mp4", "cumkey.avi"], ignore_ext=False)
+        self.assertEqual(len(res.meta_groups), 1)
+        self.assertEqual(len(res.meta_groups[0]["paths"]), 2)
+
+    def test_fuzzy_verdict_different_when_bytes_differ(self):
+        """前缀相同、大小相同但内容不同 → 判 different（重编码/不同版本）。"""
+        d = temp_dir()
+        self.addCleanup(rm_rf, d)
+        os.makedirs(os.path.join(d, "a"))
+        os.makedirs(os.path.join(d, "b"))
+        with open(os.path.join(d, "a", "cumkey.mp4"), "wb") as fh:
+            fh.write(b"x" * 2048)
+        with open(os.path.join(d, "b", "cumkeysfm.mp4"), "wb") as fh:
+            fh.write(b"y" * 2048)                       # 同大小不同内容
+        real = m.read_video_meta
+        m.read_video_meta = lambda path, *a, **k: {"dur": 20.0, "w": 1920, "h": 1080}
+        try:
+            res = m.scan_folder(d, include_sub=True, min_size=1, need_content=False,
+                                need_name=False, need_meta=True, need_similar=False,
+                                need_meta_fuzzy=True)
+        finally:
+            m.read_video_meta = real
+        self.assertEqual(len(res.meta_groups), 1)
+        self.assertEqual(res.meta_groups[0]["verified"], "different")
+
+    def test_fuzzy_cluster_unit(self):
+        """fuzzy_name_clusters 单测：前缀规则、短前缀门槛、同词干。"""
+        self.assertEqual(sorted(sorted(c) for c in
+                                 m.fuzzy_name_clusters(["cumkey", "cumkeysfm"])), [[0, 1]])
+        self.assertEqual(m.fuzzy_name_clusters(["abc", "abcdef"]), [])   # 前缀 <5 不放宽
+        self.assertEqual(m.fuzzy_name_clusters(["holiday", "weekend"]), [])
+        self.assertEqual(sorted(sorted(c) for c in
+                                 m.fuzzy_name_clusters(["cum", "cumkey", "cumkeysfm"])),
+                         [[1, 2]])                      # cum 太短不参与
+        self.assertEqual(sorted(sorted(c) for c in
+                                 m.fuzzy_name_clusters(["cumkey", "cumkey"])), [[0, 1]])
+
 
 # ==========================================================================
 # 13. 功能一：真实视频上的元数据读取、分组、校验（要 OpenCV + 示例素材）
