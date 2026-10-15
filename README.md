@@ -40,10 +40,11 @@ pip install opencv-python
 
 ```bat
 python duplicate_finder.py                       :: 打开界面
-python duplicate_finder.py --version             :: 打印版本号
+python duplicate_finder.py --version             :: 打印版本号（-V 同义）
 python duplicate_finder.py --selftest <文件夹>   :: 不开界面跑一遍完整流程（排错用）
 python duplicate_finder.py --selftest <文件夹> --contain   :: 顺带开启功能二的合集收录
 python duplicate_finder.py --selftest <文件夹> --fuzzy     :: 顺带开启功能一的「名字近似」档
+python duplicate_finder.py --selftest <文件夹> --contain --decode=gpu  :: 强制解码方式 auto/cpu/gpu
 ```
 
 没装 OpenCV 也能用，只是**功能一与功能二会自动禁用**（两者都要读视频容器），内容查重、同名分组不受影响。

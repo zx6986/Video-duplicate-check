@@ -2,7 +2,7 @@
 """
 视频重复对比工具 v0.2.2
 =====================================
-功能（0.2.0 起整合为「两大功能」，按成本从低到高依次执行）：
+功能（0.2.0 起整合为「两大功能」；实际执行按成本从低到高：功能一 → 内容查重 → 同名分组 → 功能二）：
   1. 通用查重：内容完全相同的重复文件（所有类型，BLAKE2b 逐字节校验）
   2. 功能一 · 名字+大小+时长 三同：先遍历一遍「文件名 + 大小 + 时长」，只读视频容器
      信息、不解码画面，秒级出结果并**先行显示**；组内自动做哈希校验，给出
@@ -1579,7 +1579,7 @@ def prune_result(res: "ScanResult", removed: set) -> "ScanResult":
                        ([f for f in g if f[0] not in removed] for g in res.name_groups)
                        if len(g) >= 2]
 
-    # ---------- 功能一（三同）：筛成员；剩余 ≥3 个时按剩余哈希重算结论 ----------
+    # ---------- 功能一（三同）：筛成员；剩余 ≥2 个时按剩余哈希重算结论（不足 2 个整组消失）----------
     new_meta = []
     for g in res.meta_groups:
         paths = [p for p in g["paths"] if p not in removed]
@@ -2869,7 +2869,10 @@ class App:
     def _insert_video_group(self, parent, index, group, lazy=False):
         """相似视频分组：组标题给时长/相似度/类型，文件行给分辨率/时长/相似度/关系/包含位置"""
         items = group["items"]
-        biggest = items[0]
+        # items 已按 (-size, path) 排序，items[0] 是最大者；但若有逐字节副本与之等大，
+        # items[0] 只是路径序排第一，并非「唯一体积最大」——此时不标「体积最大」，免得误导。
+        biggest = (items[0] if len(items) >= 2 and items[0]["size"] > items[1]["size"]
+                   else None)
         kind = group.get("kind", "same")
         contains = group.get("contains", {})
 
