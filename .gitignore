@@ -31,3 +31,6 @@ __*.tmp__
 .testtmp/
 .workbuddy/
 __pycache__/
+
+# ACL 诊断报告的存放目录（清理时生成，非项目文件）
+.acl-recovery/
