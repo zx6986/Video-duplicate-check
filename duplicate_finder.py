@@ -55,9 +55,10 @@ if sys.platform == "win32":  # 让窗口在高分屏上不发虚
 
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
+from tkinter import font as tkfont
 
-APP_TITLE = "视频重复对比工具 v0.2.2"
-APP_VERSION = "0.2.2"
+APP_TITLE = "视频重复对比工具 v0.3.0"
+APP_VERSION = "0.3.0"
 CHUNK_SIZE = 4 * 1024 * 1024        # 哈希读取块加大到 4MB：大文件少 4 倍系统调用，磁盘更友好
 HEAD_LIMIT = 128 * 1024             # 第一轮只读文件头 128KB 做快速比对
 UNITS = ["B", "KB", "MB", "GB", "TB", "PB"]
@@ -74,6 +75,64 @@ NAME_HASH_LIMIT = 50 * 1024 * 1024
 
 class ScanAborted(Exception):
     """用户点了「停止」：用它从深层的哈希 / 解码循环里立刻跳出来"""
+
+
+class ScanGate:
+    """停止 + 暂停的统一闸门，duck-type 兼容 threading.Event。
+
+    现有全部调用点（scan_folder / scan_similar_videos / read_hash /
+    probe_video / probe_video_dense / ff_extract_hashes）只用了
+    stop.is_set() / set() / clear()，所以把 stop 参数换成 ScanGate
+    无需改任何函数签名；暂停只是让 wait_if_paused() 阻塞，不改变
+    is_set() 的返回值（暂停 ≠ 停止）。
+
+    暂停期间用 _stop.wait(poll) 轮等：停止一旦置位立刻醒——
+    「暂停中点停止」不用等用户点继续就能收工。
+    """
+
+    def __init__(self) -> None:
+        self._stop = threading.Event()
+        self._paused = threading.Event()
+
+    # ---- threading.Event 兼容面 ----
+    def is_set(self) -> bool:
+        return self._stop.is_set()
+
+    def set(self) -> None:
+        self._stop.set()
+
+    def clear(self) -> None:
+        self._stop.clear()
+
+    # ---- 暂停面 ----
+    def pause(self) -> None:
+        self._paused.set()
+
+    def resume(self) -> None:
+        self._paused.clear()
+
+    @property
+    def paused(self) -> bool:
+        return self._paused.is_set()
+
+    def wait_if_paused(self, poll: float = 0.2) -> None:
+        while self._paused.is_set():
+            if self._stop.wait(poll):
+                return
+
+
+def gate_wait(stop) -> bool:
+    """暂停闸门：stop 是 ScanGate 且已暂停时阻塞到恢复。
+
+    返回 True 表示「应中止」——暂停期间收到了停止，或 stop 本就处于停止态
+    （对 read_hash / 解码循环就是抛 ScanAborted）。
+    stop 是普通 threading.Event（测试/命令行路径）时只回答停止态，不阻塞。
+    """
+    wait = getattr(stop, "wait_if_paused", None)
+    if wait is None:
+        return stop is not None and stop.is_set()
+    wait()
+    return stop.is_set()
 
 
 def lower_thread_priority() -> bool:
@@ -115,16 +174,29 @@ def human_size(num: int) -> str:
 
 
 def read_hash(path: str, limit: int | None = None,
-              stop: threading.Event | None = None) -> str:
+              stop: threading.Event | None = None,
+              cache: dict | None = None) -> str:
     """计算文件 BLAKE2b 摘要（比 SHA1 快 2~3 倍，结果同样稳定）。
     limit 不为 None 时只读前面 limit 字节；stop 置位时抛 ScanAborted，
-    让几十 GB 的大文件也能中途停下，不必等它读完。"""
+    让几十 GB 的大文件也能中途停下，不必等它读完。
+
+    cache：可选的内容哈希缓存（见 content_cache_key）。仅 limit 为 None
+    （全文哈希）时查询与回写——读头 128KB 本就便宜，不值得占缓存位。
+    键带大小 + mtime_ns，文件一变自动失效，续扫/重扫不再重算。
+    """
     # digest_size=20 与 SHA1 同为 160 位，碰撞概率可忽略，但速度快得多
+    key = content_cache_key(path) if (cache is not None and limit is None) else None
+    if key is not None:
+        hit = cache.get(key)
+        if hit:
+            return hit
     h = hashlib.blake2b(digest_size=20)
     read = 0
     with open(path, "rb") as fh:
         while True:
             if stop is not None and stop.is_set():
+                raise ScanAborted()
+            if gate_wait(stop):
                 raise ScanAborted()
             if limit is None:
                 n = CHUNK_SIZE
@@ -137,7 +209,10 @@ def read_hash(path: str, limit: int | None = None,
                 break
             h.update(block)
             read += len(block)
-    return h.hexdigest()
+    digest = h.hexdigest()
+    if key is not None:
+        cache[key] = digest
+    return digest
 
 
 def name_key(name: str, ignore_ext: bool) -> str:
@@ -334,6 +409,9 @@ CACHE_VERSION = 5            # 抽帧/哈希方式变更时递增，旧缓存自
 # 常驻内存就要约 139 MB、JSON 约 36 MB，而每次扫描结束都会整体重写一遍。
 # 50 万 ≈ 35 MB 内存 / 9 MB JSON，仍够缓存 250 个「2000 帧」的长视频。
 CACHE_MAX_HASHES = 500_000
+# 内容哈希缓存（blake2b 全文摘要）的条目上限。单个条目约「路径 + 40 位摘要」≈ 150 字节，
+# 30 万条 ≈ 45 MB JSON——与指纹缓存同量级，够覆盖大多数素材库；超了丢最旧的一批。
+CONTENT_CACHE_MAX = 300_000
 HASH_SIZE = 32               # 算 pHash 前先把帧缩到这个边长（32×32 灰度）
 DENSE_MAX_FRAMES = 2000      # 密集模式单个视频的指纹上限（超长视频自动放大抽帧间隔）
 # v4：密集抽帧改走 ffmpeg 顺序解码管线（哈希与 v3 的 cv2 seek 管线不通用，
@@ -469,6 +547,8 @@ def ff_extract_hashes(exe: str, path: str, interval: float, hash_size: int,
         idx = 0
         while len(hashes) < max_frames:
             if stop is not None and stop.is_set():
+                raise ScanAborted()
+            if gate_wait(stop):
                 raise ScanAborted()
             chunk = p.stdout.read(frame_bytes)     # 流式：解码一帧就能读到一帧
             if not chunk:
@@ -611,6 +691,186 @@ def save_video_cache(path: str, cache: dict) -> None:
         pass
 
 
+def content_cache_path() -> str:
+    return os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                        "content_hash_cache.json")
+
+
+def content_cache_key(path: str) -> str | None:
+    """内容哈希缓存键：路径 + 大小 + mtime_ns。与指纹缓存同款失效理由——
+    文件一变（改内容/改名/移动）键就变，旧摘要永远不会被误用。
+
+    只缓存**全文**哈希：读头 128KB 本就便宜（HEAD_LIMIT），不值得占位置；
+    键里不带管线/参数标签，因为 BLAKE2b-160 与怎么读无关，只与文件内容有关。
+    """
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    return f"{path}|{st.st_size}|{st.st_mtime_ns}"
+
+
+def load_content_cache(path: str) -> dict:
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def save_content_cache(path: str, cache: dict) -> None:
+    """与 save_video_cache 同款三道保护：剔除已删除文件、按条目数设上限丢最旧、
+    临时文件原子替换（中途被杀不会留下半个 JSON）。"""
+    try:
+        # 逐键剔除：文件没了的、键畸形的（如上游 stat 失败产出 None）单独丢。
+        # 早先是一行推导式包在整段 try 里——一个毒键会让整个保存中止，
+        # 盘上留着上一版的旧缓存，表现为「剔除没生效」。
+        alive = {}
+        for k, v in cache.items():
+            # 键形态 path|size|mtime_ns：从右侧切两段取路径（Windows 文件名
+            # 不允许 "|"，与 save_video_cache 的 rsplit 同思路）
+            parts = k.rsplit("|", 2) if isinstance(k, str) else []
+            if len(parts) == 3 and os.path.exists(parts[0]):
+                alive[k] = v
+        if len(alive) > CONTENT_CACHE_MAX:
+            ordered = sorted(alive.items(), key=lambda kv: _cache_mtime(kv[0]),
+                             reverse=True)
+            alive = dict(ordered[:CONTENT_CACHE_MAX])
+        tmp = f"{path}.tmp"
+        try:
+            with open(tmp, "w", encoding="utf-8") as fh:
+                json.dump(alive, fh, ensure_ascii=False)
+            os.replace(tmp, path)
+        finally:
+            if os.path.exists(tmp):
+                try:
+                    os.remove(tmp)
+                except OSError:
+                    pass
+    except Exception:
+        pass
+
+
+# --------------------------------------------------------------------------
+# 扫描检查点（断点续扫）：阶段边界写一份小存档，下次启动可跳过已完成阶段
+#
+# 与两个缓存的分工：指纹/哈希缓存回答「这个文件的指纹/摘要有了吗」，
+# 检查点回答「哪些阶段的分组已经算完了」。分组本身都是小对象（只含命中的组），
+# 真正占地方的指纹与哈希不进来——恢复时遍历照跑、阶段计算跳过、I/O 全吃缓存。
+# --------------------------------------------------------------------------
+CHECKPOINT_VERSION = 1            # 存档结构变更时递增，旧结构整体作废重算
+CHECKPOINT_FILE = "scan_checkpoint.json"
+CKPT_PHASES = ("meta", "content", "name", "similar")
+
+
+def checkpoint_path() -> str:
+    return os.path.join(os.path.dirname(os.path.abspath(__file__)), CHECKPOINT_FILE)
+
+
+def manifest_of(files) -> dict:
+    """文件清单摘要：{count, total_size, digest}。
+
+    恢复时与当前遍历结果比对：不一致（暂停期间文件有增删/改动）就丢弃全部分组
+    重算——宁可重算几分钟，也不拿「文件都变了你还在算」吓人。排序后再哈希，
+    不依赖 scandir 的枚举顺序（同一目录树两次遍历的顺序理论上不保证一致）。
+    """
+    h = hashlib.blake2b(digest_size=20)
+    total = 0
+    lines = []
+    for path, size, _name in files:
+        total += size
+        lines.append(f"{path}|{size}\n")
+    lines.sort()
+    for line in lines:
+        h.update(line.encode("utf-8", "replace"))
+    return {"count": len(files), "total_size": total, "digest": h.hexdigest()}
+
+
+def save_checkpoint(payload: dict) -> None:
+    """原子写（临时文件 + replace），与两个缓存同款防半截 JSON。"""
+    data = dict(payload)
+    data["version"] = CHECKPOINT_VERSION
+    data["saved_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
+    path = checkpoint_path()
+    tmp = f"{path}.tmp"
+    try:
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(data, fh, ensure_ascii=False)
+        os.replace(tmp, path)
+    except Exception:
+        pass
+    finally:
+        if os.path.exists(tmp):
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+
+
+def load_checkpoint() -> dict | None:
+    """读存档；版本不符/文件损坏一律返回 None（当作没有，重新全扫）。"""
+    try:
+        with open(checkpoint_path(), "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+    except Exception:
+        return None
+    if not isinstance(data, dict) or data.get("version") != CHECKPOINT_VERSION:
+        return None
+    if not isinstance(data.get("phases_done"), list):
+        return None
+    return data
+
+
+def clear_checkpoint() -> None:
+    try:
+        os.remove(checkpoint_path())
+    except OSError:
+        pass
+
+
+def groups_from_checkpoint(carry: dict, result: "ScanResult") -> None:
+    """把存档分组装载进 ScanResult（JSON round-trip 后的形状修回内部形状：
+    元组键的 contains、元组成员的组、inode 元组）。"""
+    result.meta_groups = carry.get("meta_groups") or []
+    result.content_groups = [[tuple(f) for f in g]
+                             for g in carry.get("content_groups") or []]
+    result.name_groups = [[tuple(f) for f in g]
+                          for g in carry.get("name_groups") or []]
+    groups = []
+    for g in carry.get("video_groups") or []:
+        g = dict(g)
+        contains_list = g.pop("contains_list", []) or []
+        g["contains"] = {(c[0], c[1]): c[2] for c in contains_list}
+        groups.append(g)
+    result.video_groups = groups
+    result.inode_map = {p: tuple(v) for p, v in (carry.get("inode_map") or {}).items()}
+    result.video_stats = carry.get("video_stats") or {}
+
+
+def groups_to_checkpoint(res: "ScanResult") -> dict:
+    """分组 → 可 JSON 序列化的形状（groups_from_checkpoint 的逆操作）。
+
+    contains 的键是 (短路径, 长路径) 元组，JSON 对象键只收字符串——必须先转成
+    contains_list[[短, 长, 详情], ...]，并把元组键的原件从组里剔掉，否则
+    json.dump 直接 TypeError。
+    """
+    video_groups = []
+    for g in res.video_groups:
+        g2 = {k: v for k, v in g.items() if k != "contains"}
+        g2["contains_list"] = [[ps, pl, hit]
+                               for (ps, pl), hit in (g.get("contains") or {}).items()]
+        video_groups.append(g2)
+    return {
+        "meta_groups": res.meta_groups,
+        "content_groups": [[list(f) for f in g] for g in res.content_groups],
+        "name_groups": [[list(f) for f in g] for g in res.name_groups],
+        "video_groups": video_groups,
+        "inode_map": {p: list(v) for p, v in res.inode_map.items()},
+        "video_stats": res.video_stats,
+    }
+
+
 def _cache_hit(cache: dict | None, key):
     """缓存命中检查：键存在、有哈希、且是当前算法版本才复用。"""
     if cache is None or not key or key not in cache:
@@ -695,6 +955,8 @@ def probe_video(cv2, path: str, frame_count: int, cache: dict | None = None,
             for i in range(frame_count):
                 if stop is not None and stop.is_set():
                     raise ScanAborted()
+                if gate_wait(stop):
+                    raise ScanAborted()
                 idx = max(0, min(int((i + 0.5) * total / frame_count), total - 1))
                 if not cap.set(cv2.CAP_PROP_POS_FRAMES, idx):
                     continue
@@ -709,6 +971,8 @@ def probe_video(cv2, path: str, frame_count: int, cache: dict | None = None,
             raw: list[int] = []
             for _ in range(4000):
                 if stop is not None and stop.is_set():
+                    raise ScanAborted()
+                if gate_wait(stop):
                     raise ScanAborted()
                 ok, frame = cap.read()
                 if not ok or frame is None:
@@ -777,11 +1041,19 @@ FFMPEG_ANY_BYTES = 4 * 1024 * 1024    # 「纯 CPU 顺序解码」模式下更�
 # 实测（32 核 + RTX 4060 笔记本，4 个 36~488MB 视频整批逐帧扫描）：
 #   OpenCV 逐帧 seek：8.6s 墙钟，平均吃 25.5% 全部核心，峰值 87.8%  ← 会满载
 #   ffmpeg 顺序解码：7~19s 墙钟，平均 0.3%，峰值 2.9%              ← 完全不抢前台
+# 下拉框只放短标签，解释交给下面一行提示：三张卡并排时选项文案一长，
+# 要么被裁（v0.2.2 那样），要么把整张卡顶出窗口。
 DECODE_MODES = [
-    ("自动（推荐）：大文件顺序解码，HEVC/AV1/VP9 走显卡", "auto"),
-    ("更省 CPU：全部走显卡解码（重码流明显，普通 H264 会更慢）", "gpu"),
-    ("更快：只用 CPU 顺序解码（小文件也提前走顺序解码）", "cpu"),
+    ("自动（推荐）", "auto"),
+    ("全部走显卡解码", "gpu"),
+    ("只用 CPU 顺序解码", "cpu"),
 ]
+# 每条一行的长度上限：卡片只有 ~300px 宽，换行会把第三张卡撑得比另两张高出一截
+DECODE_HINTS = {
+    "auto": "中位数 ≥25MB 才走 ffmpeg；重码流交给显卡",
+    "gpu": "最省 CPU；普通 H264 反而更慢",
+    "cpu": "不用显卡，门槛降到 ≥4MB，最短墙钟",
+}
 
 
 def ff_read_meta(cv2, path: str):
@@ -994,6 +1266,8 @@ def probe_video_dense(cv2, path: str, interval: float = 2.0,
         t = 0.0
         while t < duration:
             if stop is not None and stop.is_set():
+                raise ScanAborted()
+            if gate_wait(stop):
                 raise ScanAborted()
             if not cap.set(cv2.CAP_PROP_POS_MSEC, t * 1000.0):
                 break
@@ -1284,6 +1558,8 @@ def scan_similar_videos(
         workers = min(4, cpu) if total <= 300 else 2
 
     def probe(item):
+        # 池线程入口守门：暂停时在这里排队等恢复，不取消未开始的 futures
+        gate_wait(stop)
         if contain:
             return probe_video_dense(cv2, item[0], interval=dense_interval,
                                      cache=cache, stop=stop, ffexe=ffexe,
@@ -1312,7 +1588,8 @@ def scan_similar_videos(
                 undecodable.append(item[2])
             # 关键：用户点了「停止」就立刻收工——取消还没开始的解码任务，
             # 正在解码的会在下一帧自己抛 ScanAborted，几百毫秒内就能退出。
-            if aborted or stopped():
+            # 暂停时在 gate_wait 里阻塞：池线程同步守门，恢复后无缝继续。
+            if aborted or stopped() or gate_wait(stop):
                 for f in futures:
                     f.cancel()
                 aborted = True
@@ -1388,7 +1665,7 @@ def scan_similar_videos(
     contains: dict[tuple, dict] = {}         # (short_path, long_path) -> 包含详情
 
     for i, (a, b) in enumerate(same_pairs, 1):
-        if stopped():
+        if stopped() or gate_wait(stop):
             return []
         pa, pb = a[0][0], b[0][0]
         dists = hash_distances(a[1]["hash"], b[1]["hash"])
@@ -1416,7 +1693,7 @@ def scan_similar_videos(
         return arr
 
     for j, (short, long) in enumerate(cont_pairs, 1):
-        if stopped():
+        if stopped() or gate_wait(stop):
             return []
         ps, pl = short[0][0], long[0][0]
         hit = find_containment(short[1], long[1], threshold,
@@ -1590,8 +1867,11 @@ def prune_result(res: "ScanResult", removed: set) -> "ScanResult":
         if g["verified"] != "unchecked":
             digs = {res.hash_map.get(p) for p in paths}
             if None in digs:
-                # 哈希结果被删掉了（不该发生），宁可退回「未校验」也不要给出错结论
-                g2["verified"] = "unchecked"
+                # 哈希不在手（断点续扫装载的分组没带 hash_map，摘要只在内容缓存里）：
+                # identical 是全同集合，删人后必然仍全同，结论可以保留；
+                # different 删掉异类后剩下的可能恰好相同，无法证明 → 退回未校验
+                g2["verified"] = ("identical" if g["verified"] == "identical"
+                                  else "unchecked")
             else:
                 # 按剩余成员如实重算：原来「全同」删一个仍全同；
                 # 原来「不同」删掉唯一的异类后，剩下的可能恰好相同。
@@ -1693,19 +1973,54 @@ def scan_folder(
     status=None,
     partial=None,
     stop: threading.Event | None = None,
+    resume: dict | None = None,
 ) -> ScanResult:
     """遍历文件夹并分组，返回 ScanResult。status 是进度回调，stop 用于中途停止。
 
     partial：功能一（名字+大小+时长）做完就回调一次当前结果，让界面**先把三同
     分组显示出来**，不用等后面几十秒的内容级比对（功能二）。
     阶段顺序按成本排：遍历 → 功能一（只读容器）→ 逐字节查重 → 同名 → 功能二（抽帧）。
+
+    resume：断点续扫存档（load_checkpoint 的返回值）。遍历永远重跑（磁盘是
+    事实真相），存档只用于跳过「已完成阶段」的分组计算；清单摘要对不上
+    （暂停期间文件有增删）就整体作废，缓存此时仍然兜底。
     """
     result = ScanResult()
     emit = status if status is not None else (lambda _msg: None)
     t0 = time.time()
+    # 内容哈希缓存：全文 BLAKE2b 是扫描里最贵的磁盘操作，跨会话/重扫都靠它复用
+    ccache_path = content_cache_path()
+    ccache = load_content_cache(ccache_path)
 
     def stopped() -> bool:
         return stop is not None and stop.is_set()
+
+    def bail() -> ScanResult:
+        """统一收尾：标记已停止 + 落盘内容哈希缓存后返回。
+        缓存落盘放在这里而不是各 return 点重复写，漏一处就会丢一整段的哈希。"""
+        result.stopped = True
+        save_content_cache(ccache_path, ccache)
+        return result
+
+    def write_ckpt(done: list) -> None:
+        """阶段边界落检查点：参数 + 已完成阶段 + 分组 + 清单摘要。
+        分组只含命中的组（小对象）；指纹与哈希在另外两个缓存里，不重复存。"""
+        save_checkpoint({
+            "args": dict(root=root, include_sub=include_sub, min_size=min_size,
+                         ignore_ext=ignore_ext, need_content=need_content,
+                         need_name=need_name, need_meta=need_meta,
+                         need_meta_fuzzy=need_meta_fuzzy, need_similar=need_similar,
+                         video_frames=video_frames, video_threshold=video_threshold,
+                         video_duration_tol=video_duration_tol,
+                         video_min_seconds=video_min_seconds,
+                         video_contain=video_contain,
+                         video_dense_interval=video_dense_interval,
+                         video_decode_mode=video_decode_mode),
+            "phases_done": done,
+            "manifest": manifest_of(result.files),
+            "groups": groups_to_checkpoint(result),
+            "elapsed": time.time() - t0,
+        })
 
     # ---------- 第一步：遍历目录，收集文件 ----------
     # 用 os.scandir 而不是 os.walk + os.stat：目录项的类型和大小在枚举时
@@ -1725,9 +2040,8 @@ def scan_folder(
     # realpath 70 µs/目录），10 万个目录大约多 2.8 s，值得。
     seen_dirs: set = set()
     while stack:
-        if stopped():
-            result.stopped = True
-            return result
+        if stopped() or gate_wait(stop):
+            return bail()
         dirpath = stack.pop()
         try:
             st_dir = os.stat(dirpath)
@@ -1750,9 +2064,8 @@ def scan_folder(
                 for entry in it:
                     seen += 1
                     # 单个目录里几十万个文件时也能中途停下
-                    if seen % 2000 == 0 and stopped():
-                        result.stopped = True
-                        return result
+                    if seen % 2000 == 0 and (stopped() or gate_wait(stop)):
+                        return bail()
                     try:
                         if entry.is_symlink():
                             # 与 os.walk 默认行为一致：不下钻目录符号链接；
@@ -1777,11 +2090,43 @@ def scan_folder(
             emit(f"正在遍历文件夹… 已找到 {len(result.files):,} 个文件")
     result.scanned = len(result.files)
 
+    # ---------- 断点续扫：校验存档，决定哪些阶段可以跳过 ----------
+    skip: set = set()
+    if resume:
+        if manifest_of(result.files) == resume.get("manifest"):
+            skip = {p for p in resume.get("phases_done") or [] if p in CKPT_PHASES}
+            groups_from_checkpoint(resume.get("groups") or {}, result)
+            if skip:
+                emit("沿用扫描存档：跳过已完成阶段（"
+                     + "、".join({"meta": "功能一", "content": "内容查重",
+                                  "name": "同名分组", "similar": "功能二"}.get(p, p)
+                                 for p in ("meta", "content", "name", "similar")
+                                 if p in skip)
+                     + "），继续未完成部分")
+        else:
+            emit("扫描存档与当前文件不一致，已丢弃存档重新计算（缓存仍有效）")
+    done_phases: list = [p for p in CKPT_PHASES if p in skip]
+
     # ---------- 第二步：功能一 · 元数据「三同」（名字 + 大小 + 时长）----------
     # 只读视频容器信息（约 15ms/个，不解码画面），所以这一步几乎总是最先出结果。
     # 做完立刻通过 partial 交给界面显示：用户要的正是「先遍历一遍名字/大小/时长，
     # 先显示出来」，内容级比对（功能二）在下面慢慢跑。
-    if need_meta and not stopped():
+    if "meta" in skip:
+        # 续扫：分组直接来自存档。meta_map（文件行的分辨率/时长展示）不在存档里，
+        # 从视频缓存按需捞回——捞不到的行显示留空，不影响分组结论
+        mcache = load_video_cache(video_cache_path())
+        for g in result.meta_groups:
+            for p in g["paths"]:
+                mk = video_cache_key(p, cache_tag("meta", 0, 0, 0))
+                hit = _meta_hit(mcache, mk) if mk else None
+                if hit:
+                    result.meta_map[p] = {k: hit.get(k)
+                                          for k in ("dur", "w", "h", "fps", "codec")}
+        result.phase = "功能一完成（沿用存档）"
+        if partial is not None:
+            result.seconds = time.time() - t0
+            partial(snapshot_result(result))
+    elif need_meta and not stopped():
         videos = [f for f in result.files
                   if os.path.splitext(f[2])[1].lower() in VIDEO_EXTS and f[1] >= 1024]
         if not videos:
@@ -1796,10 +2141,14 @@ def scan_folder(
             done = 0
             cpu = os.cpu_count() or 2
             # 读容器属性主要是磁盘 IO，并发可以比解码线程多一些
+            def meta_job(item):
+                # 池线程入口守门：暂停时在这里排队等恢复，不取消未开始的任务
+                gate_wait(stop)
+                return read_video_meta(item[0], None, mcache, stop, m_hits)
+
             with ThreadPoolExecutor(max_workers=min(6, cpu),
                                     initializer=lower_thread_priority) as pool:
-                futs = {pool.submit(read_video_meta, item[0], None, mcache, stop, m_hits):
-                        item[0] for item in videos}
+                futs = {pool.submit(meta_job, item): item[0] for item in videos}
                 aborted = False
                 for fut in as_completed(futs):
                     p = futs[fut]
@@ -1812,7 +2161,7 @@ def scan_folder(
                     done += 1
                     if meta:
                         result.meta_map[p] = meta
-                    if aborted or stopped():
+                    if aborted or stopped() or gate_wait(stop):
                         for f in futs:
                             f.cancel()
                         aborted = True
@@ -1867,6 +2216,9 @@ def scan_folder(
                 ]
                 pending_groups.extend(approx_groups)
                 for group in pending_groups:
+                    if stopped() or gate_wait(stop):
+                        result.stopped = True
+                        break
                     paths = group["paths"]
                     size = group["size"]
                     # ≤NAME_HASH_LIMIT 才自动校验内容：宁可如实标注「未校验」，
@@ -1876,7 +2228,8 @@ def scan_folder(
                         for p in paths:
                             if p not in result.hash_map:
                                 try:
-                                    result.hash_map[p] = read_hash(p, stop=stop)
+                                    result.hash_map[p] = read_hash(p, stop=stop,
+                                                                  cache=ccache)
                                 except ScanAborted:
                                     result.stopped = True
                                     break
@@ -1906,18 +2259,22 @@ def scan_folder(
                     if partial is not None:
                         result.seconds = time.time() - t0
                         partial(snapshot_result(result))
+                    if "meta" not in done_phases:
+                        done_phases.append("meta")
+                    write_ckpt(done_phases)
 
     # ---------- 第三步：内容完全相同的重复文件（逐字节，所有类型）----------
-    if need_content and not stopped():
+    if "content" in skip:
+        pass                       # 分组已来自存档（inode_map 一并装载）
+    elif need_content and not stopped():
         size_count = Counter(sz for _, sz, _ in result.files)
         candidates = [f for f in result.files if size_count[f[1]] > 1]  # 只有大小相同的才可能重复
         if candidates:
             emit(f"正在比对 {len(candidates):,} 个大小相同的候选文件…")
             head_groups: dict[tuple[int, str], list[str]] = defaultdict(list)
             for i, (path, size, _n) in enumerate(candidates, 1):
-                if stopped():
-                    result.stopped = True
-                    return result
+                if stopped() or gate_wait(stop):
+                    return bail()
                 # 功能一已算过完整哈希的小文件（size ≤ HEAD_LIMIT 时「读头」=「读全文」，
                 # 两种哈希相等）直接复用，省一次打开文件。
                 digest = result.hash_map.get(path) if size <= HEAD_LIMIT else None
@@ -1925,8 +2282,7 @@ def scan_folder(
                     try:
                         digest = read_hash(path, HEAD_LIMIT, stop)
                     except ScanAborted:
-                        result.stopped = True
-                        return result
+                        return bail()
                     except OSError as exc:
                         result.errors.append(f"{path}: {exc}")
                         continue
@@ -1947,19 +2303,17 @@ def scan_folder(
                         final[(size, head)].append(p)
                     continue
                 for p in paths:
-                    if stopped():
-                        result.stopped = True
-                        return result
+                    if stopped() or gate_wait(stop):
+                        return bail()
                     # 功能一（三同 ≤50MB）已经算过完整哈希的直接复用，不再重读一遍磁盘。
                     # 走到这里 hash_map 里只可能是「完整哈希」：比文件头还小的文件在上面的
                     # size <= HEAD_LIMIT 分支就处理完了，不会带着头哈希混进这一轮。
                     digest = result.hash_map.get(p)
                     if digest is None:
                         try:
-                            digest = read_hash(p, stop=stop)
+                            digest = read_hash(p, stop=stop, cache=ccache)
                         except ScanAborted:
-                            result.stopped = True
-                            return result
+                            return bail()
                         except OSError as exc:
                             result.errors.append(f"{p}: {exc}")
                             continue
@@ -1991,9 +2345,14 @@ def scan_folder(
             for (size, head), paths in head_groups.items():
                 if len(paths) == 1 and size <= HEAD_LIMIT:
                     result.hash_map[paths[0]] = head
+        if "content" not in done_phases:
+            done_phases.append("content")
+        write_ckpt(done_phases)
 
     # ---------- 第四步：找文件名相同的文件（通用，所有类型）----------
-    if need_name and not stopped():
+    if "name" in skip:
+        pass                       # 分组已来自存档
+    elif need_name and not stopped():
         emit("正在按文件名分组…")
         by_name: dict[str, list[tuple[str, int, str]]] = defaultdict(list)
         for item in result.files:
@@ -2013,23 +2372,26 @@ def scan_folder(
         if todo:
             emit(f"正在校验同名文件的内容… 0/{len(todo)}")
             for i, path in enumerate(todo, 1):
-                if stopped():
-                    result.stopped = True
-                    return result
+                if stopped() or gate_wait(stop):
+                    return bail()
                 try:
-                    result.hash_map[path] = read_hash(path, stop=stop)
+                    result.hash_map[path] = read_hash(path, stop=stop, cache=ccache)
                 except ScanAborted:
-                    result.stopped = True
-                    return result
+                    return bail()
                 except OSError as exc:
                     result.errors.append(f"{path}: {exc}")
                 if i % 50 == 0:
                     emit(f"正在校验同名文件的内容… {i:,}/{len(todo):,}")
+        if "name" not in done_phases:
+            done_phases.append("name")
+        write_ckpt(done_phases)
 
     # ---------- 第五步：功能二 · 视频内容对比（抽帧 + 感知哈希）----------
     # 「相同视频」始终比对；勾选 contain（合集收录）时同一次扫描顺带滑窗定位
     # 「长合集里收录了哪些小视频」，两类结论一起给出。
-    if need_similar and not stopped():
+    if "similar" in skip:
+        result.phase = "功能二完成（沿用存档）"
+    elif need_similar and not stopped():
         result.phase = "功能二：抽帧比对中…"
         try:
             has_video = any(os.path.splitext(f[2])[1].lower() in VIDEO_EXTS and f[1] >= 1024
@@ -2070,7 +2432,505 @@ def scan_folder(
     if not result.stopped and (not result.phase
                                or result.phase.startswith("功能二：抽帧")):
         result.phase = "扫描完成"
+    save_content_cache(ccache_path, ccache)
+    if not result.stopped:
+        # 正常跑完：检查点使命完成，删掉——下次启动不再弹「继续上次扫描」。
+        # 被停止的扫描保留检查点（阶段边界写的那几份），供下次断点续扫
+        clear_checkpoint()
     return result
+
+
+# --------------------------------------------------------------------------
+# 主题：设计 token、clam 扁平主题装配、结果表列定义
+#
+# 三条在本机（Tk 8.6.15 / Win11）实测出的约束决定了这套外观的形状，
+# 改配色或加控件前先读一遍，否则纸面好看、实现端必然失真：
+#   1. 只有 clam/alt/default 吃自定义配色，vista 一律忽略 —— 所以基底换成 clam；
+#   2. Treeview 的 tag 不支持逐单元格颜色（-foreground 传按列列表会报 unknown color
+#      name），所以「结论」只能整行上色 + 符号/文字双编码；
+#   3. 没有圆角/阴影/渐变，也没有 font-feature-settings —— 层级只能靠描边、留白、
+#      字重，等宽数字必须换字体族（Cascadia Mono），图标只能用 UI 字体里就有的
+#      Unicode 符号（✓ ★ ◇ ? ≡ ⊂），不能用 Segoe Fluent Icons 的私用区字形。
+# 每个前景/背景配对的对比度都按 WCAG 实算过，数值标在注释里，改值请复核。
+# --------------------------------------------------------------------------
+LIGHT = {
+    "name": "light",
+    "window": "#F4F5F7",        # 应用底色（所有分区卡片所在的场）
+    "surface": "#FFFFFF",       # 表格 / 摘要条
+    "surface_alt": "#FAFBFC",   # 表头 / 进度槽
+    "field": "#FFFFFF",         # 输入框
+    "border": "#E2E5EA",        # 装饰性描边、分隔线
+    "border_strong": "#8A94A3",  # 控件描边：对白底 3.07:1，满足 WCAG 1.4.11
+    "text1": "#111827",         # 17.74:1 AAA
+    "text2": "#4B5563",         #  7.56:1 AAA
+    "text3": "#5F6B7C",         #  5.41:1（旧值 #6B7280 在 window 底色上只有 4.43，不达标）
+    "disabled": "#9AA3AF",
+    "accent": "#2563EB",        # 主按钮底：白字 5.17:1
+    "accent_hover": "#1D4ED8",
+    "link": "#1D4ED8",
+    "sel_bg": "#DBEAFE", "sel_text": "#111827",   # 14.54:1
+    "hit_bg": "#FEF3C7", "hit_text": "#111827",   # 15.93:1
+    "ok": "#15803D", "ok_bg": "#ECFDF5",          #  5.02:1
+    "info": "#1D4ED8", "info_bg": "#EFF6FF",
+    "warn": "#B45309", "warn_bg": "#FFFBEB",      #  5.02:1
+    "danger": "#DC2626", "danger_bg": "#FEF2F2",  #  4.83:1
+    "thumb": "#C3CAD4", "thumb_hover": "#A5AEBB",
+    "titlebar_dark": False,
+}
+DARK = {
+    "name": "dark",
+    "window": "#0F1115",
+    "surface": "#171A21",
+    "surface_alt": "#1C2028",
+    "field": "#12151B",         # 输入框下陷：用明度台阶分担描边的表达任务
+    "border": "#2A2F3A",
+    "border_strong": "#6B7482",  # 对 surface 3.69:1（合规值，比多数暗色主题偏亮）
+    "text1": "#E6EAF2",         # 14.44:1
+    "text2": "#A7B0C0",         #  7.97:1
+    "text3": "#8A94A6",         #  5.69:1
+    "disabled": "#5C6572",
+    "accent": "#2563EB",        # 与亮色同值，保持品牌一致；白字 5.17:1
+    "accent_hover": "#3B82F6",
+    "link": "#7FA9F5",
+    "sel_bg": "#1E3A5F", "sel_text": "#E6EAF2",   #  9.54:1
+    "hit_bg": "#4A3A0F", "hit_text": "#E6EAF2",   #  9.15:1
+    "ok": "#4ADE80", "ok_bg": "#10231A",          #  9.99:1
+    "info": "#7FA9F5", "info_bg": "#101A2E",
+    "warn": "#FBBF24", "warn_bg": "#2A2109",      # 10.43:1
+    "danger": "#F87171", "danger_bg": "#2A1416",  #  6.29:1
+    "thumb": "#3D4451", "thumb_hover": "#4F5867",
+    "titlebar_dark": True,
+}
+THEMES = {"light": LIGHT, "dark": DARK}
+THEME_MODES = (("跟随系统", "system"), ("亮色", "light"), ("暗色", "dark"))
+DENSITY = (("紧凑", 22), ("标准", 26), ("宽松", 30))
+DEFAULT_DENSITY = 26
+UI_PREFS_FILE = "ui_prefs.json"
+
+# 结果表列模型：显示顺序 == values 元组顺序（Treeview 按位置映射，中途不可重排）。
+# 测试用 COL_IDX 取列，不要再写死下标。
+COLUMNS = ("verdict", "size", "bytes", "meta", "path")
+COL_IDX = {c: i for i, c in enumerate(COLUMNS)}
+BLANK_ROW = ("",) * len(COLUMNS)
+
+# 「结论」列的取值：符号 + 文字双编码，颜色只是第三重冗余（TK 不能逐单元格上色，
+# 而且色觉障碍用户必须也能读懂）。
+V_IDENTICAL = "✓ 逐字节相同"
+V_ALSO_SAME = "✓ 内容也完全相同"
+V_DIFFERENT = "◇ 内容不同"
+V_UNCHECKED = "? 未校验内容"
+V_HARDLINK = "≡ 硬链接"
+V_KEEP = "★ 建议保留"
+V_SAFE = "✓ 可安全删除"
+V_JUDGE = "◇ 需人工判断"
+V_PERCEPTUAL = "≈ 同内容·不同版本"      # 功能二：感知同一内容，只是分辨率/码率/名字不同
+V_CONTAIN = "⊂ 合集收录"
+V_CONTAINER = "⊃ 合集"
+V_PART = "⊂ 被收录"
+
+COLUMN_DEFS = {
+    "verdict": ("结论", "w"), "size": ("大小", "e"), "bytes": ("字节数", "e"),
+    "meta": ("分辨率 · 时长 · 相似度", "w"), "path": ("完整路径", "w"),
+}
+# 1338px 窗口下不产生横向滚动的分配；只有「完整路径」吸收富余宽度
+COLUMN_WIDTHS = {"verdict": 172, "size": 88, "bytes": 104, "meta": 224, "path": 340}
+TREE_ROOT_WIDTH = 360
+# Treeview 没有单元格内边距：右对齐列的文本会贴着列边界，和下一列的左对齐文本贴死。
+# 所以左对齐的三列在显示值前面补一个 gutter —— 只影响显示，复制/导出走的是原始数据。
+CELL_INSET = "  "
+
+
+def row_values(verdict: str = "", size: str = "", bytes_: str = "",
+               meta: str = "", path: str = "") -> tuple:
+    """按 COLUMNS 顺序拼一行的显示值（顺带补 gutter）。集中一处，免得漏掉。"""
+    return (CELL_INSET + verdict if verdict else "", size, bytes_,
+            CELL_INSET + meta if meta else "", CELL_INSET + path if path else "")
+
+
+def heading_label(cid: str, arrow: str = "") -> str:
+    """表头要和单元格对齐：左对齐列补同样的左内缩（否则表头比内容靠左 8px，看着就是错位），
+    右对齐列在尾部留 gutter（否则「字节数」和下一列表头贴死）。Treeview 没有单元格内边距，
+    只能把间隙画进文字里。"""
+    text, anchor = COLUMN_DEFS[cid]
+    return text + arrow + " " if anchor == "e" else CELL_INSET + text + arrow
+
+
+def ui_prefs_path() -> str:
+    return os.path.join(os.path.dirname(os.path.abspath(__file__)), UI_PREFS_FILE)
+
+
+def load_ui_prefs() -> dict:
+    """读界面偏好（主题模式 / 密度）。读不到或坏了就用默认值，绝不因此启动失败。"""
+    try:
+        with open(ui_prefs_path(), "r", encoding="utf-8") as fh:
+            raw = json.load(fh)
+        return raw if isinstance(raw, dict) else {}
+    except Exception:
+        return {}
+
+
+def save_ui_prefs(prefs: dict) -> None:
+    try:
+        with open(ui_prefs_path(), "w", encoding="utf-8") as fh:
+            json.dump(prefs, fh, ensure_ascii=False, indent=1)
+    except OSError:
+        pass          # 只影响下次启动的默认值，本次照常运行
+
+
+def system_wants_dark() -> bool:
+    """读 Windows 的 AppsUseLightTheme。非 Windows 或读不到一律按亮色。"""
+    if sys.platform != "win32":
+        return False
+    try:
+        import winreg
+
+        with winreg.OpenKey(
+                winreg.HKEY_CURRENT_USER,
+                r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize") as key:
+            return winreg.QueryValueEx(key, "AppsUseLightTheme")[0] == 0
+    except Exception:
+        return False
+
+
+def resolve_dark(mode: str) -> bool:
+    return system_wants_dark() if mode == "system" else mode == "dark"
+
+
+def apply_titlebar(widget, dark: bool) -> None:
+    """把系统标题栏染成深色（Tk 管不到标题栏，只能走 DWM）。失败无副作用。"""
+    if sys.platform != "win32":
+        return
+    try:
+        import ctypes
+
+        hwnd = ctypes.windll.user32.GetParent(widget.winfo_id())
+        if not hwnd:
+            return
+        value = ctypes.c_int(1 if dark else 0)
+        dwm = ctypes.windll.dwmapi
+        # 20 = DWMWA_USE_IMMERSIVE_DARK_MODE（Win10 1809+；更早的 17763 是 19）
+        for attr in (20, 19):
+            if dwm.DwmSetWindowAttribute(ctypes.c_void_p(hwnd), ctypes.c_int(attr),
+                                         ctypes.byref(value), ctypes.sizeof(value)) == 0:
+                break
+    except Exception:
+        pass
+
+
+def build_fonts(root) -> dict:
+    """字族按存在与否回退；Tk 没有 font-feature-settings，等宽数字只能换字体族。"""
+    try:
+        families = set(tkfont.families(root))
+    except tk.TclError:
+        families = set()
+
+    def pick(candidates: tuple, size: int, weight="normal"):
+        fam = next((c for c in candidates if not families or c in families),
+                   candidates[-1])
+        return tkfont.Font(root=root, family=fam, size=size, weight=weight)
+
+    ui = ("Microsoft YaHei UI", "Segoe UI", "TkDefaultFont")
+    mono = ("Cascadia Mono", "Consolas", "TkFixedFont")
+    return {
+        "ui": pick(ui, 10), "ui_b": pick(ui, 10, "bold"),
+        "sm": pick(ui, 9), "sm_b": pick(ui, 9, "bold"),
+        "head": pick(ui, 9, "bold"), "sec": pick(ui, 11, "bold"),
+        "mono": pick(mono, 9), "mono_b": pick(mono, 9, "bold"),
+        "stat": pick(mono, 13, "bold"),
+    }
+
+
+def paint_check_images(imgs: dict, t: dict, size: int = 16, gap: int = 8) -> None:
+    """现画勾选框三帧。clam 自带的对勾在 16px 下看着像个 ✗（「否」的形状），语义正好反了，
+    而它是这个界面出现次数最多的控件。未选 = 描边空框；选中 = accent 实底 + 白色对勾；
+    禁用 = 灰底灰边，和灰掉的文字配成一套。
+
+    图标与文字之间的间隙**画进图里**（右侧留 gap 像素底色）：element 的 -padding 实测
+    撑不出这段距离，框和文字还是会贴死。"""
+    wide = size + gap
+
+    def paint(img, fill, edge, mark=None):
+        img.put(t["window"], to=(0, 0, wide, size))     # 整条先铺窗口色，右侧就是间隙
+        img.put(fill, to=(0, 0, size, size))
+        for x in range(size):
+            img.put(edge, to=(x, 0, x + 1, 1))
+            img.put(edge, to=(x, size - 1, x + 1, size))
+        for y in range(size):
+            img.put(edge, to=(0, y, 1, y + 1))
+            img.put(edge, to=(size - 1, y, size, y + 1))
+        if mark:
+            for (x0, y0), (x1, y1) in zip([(4, 8), (7, 11), (13, 4)], [(7, 11), (13, 4)]):
+                steps = max(abs(x1 - x0), abs(y1 - y0), 1)
+                for i in range(steps + 1):
+                    x = x0 + (x1 - x0) * i // steps
+                    y = y0 + (y1 - y0) * i // steps
+                    img.put(mark, to=(max(0, x - 1), max(0, y - 1),
+                                      min(size, x + 1), min(size, y + 1)))
+
+    paint(imgs["off"], t["field"], t["border_strong"])
+    paint(imgs["on"], t["accent"], t["accent"], "#FFFFFF")
+    paint(imgs["dis"], t["surface_alt"], t["border"], t["disabled"])
+
+
+def ensure_check_element(style, root, t: dict, size: int = 16, gap: int = 8) -> None:
+    """把上面几帧挂成一个自定义 indicator element（每个 root 只建一次）。
+    缓存挂在 root 上而不是 Style 上：ttk.Style 无参构造会沿用上一个解释器的样式表，
+    图片却建在当前解释器里，跨过去就是死图。"""
+    wide = size + gap                   # 图标与文字的间隙画进图里（element 的 -padding 撑不出来）
+    imgs = getattr(root, "_uix_check", None)
+    if imgs is None:
+        # 图片和 Style 必须绑同一个解释器：Style 无参构造会沿用上一个 root 的
+        # ttk::style，图片却建在当前 root 里，element_create 就报 image doesn't exist。
+        imgs = {k: tk.PhotoImage(master=root, width=wide, height=size)
+                for k in ("off", "on", "dis")}
+        root._uix_check = imgs          # 必须持有引用，否则被 GC 掉图标就空了
+        style.element_create("Uix.Check.indicator", "image", imgs["off"].name,
+                             ("disabled", imgs["dis"].name),
+                             ("selected", imgs["on"].name),
+                             border=0, sticky="w", width=wide, height=size)
+        # 两处 sticky 都不能带 n/s：image element 被拉高后会把图**纵向平铺成两瓣**。
+        # 实测只有 element 与 layout item 都收着（sticky="w"）时才画一份并垂直居中。
+        # indicator 也必须是 focus/label 的「兄弟」而不是父节点：当容器时图会铺满整块，
+        # 实测结果是一条蓝底把整行文字糊掉。
+        style.layout("TCheckbutton", [("Checkbutton.padding", {
+            "side": "left", "sticky": "nswe", "children": [
+                ("Uix.Check.indicator", {"side": "left", "sticky": "w"}),
+                ("Checkbutton.focus", {"side": "left", "sticky": "nswe", "children": [
+                    ("Checkbutton.label", {"side": "left", "sticky": "nswe"})]})]})])
+    paint_check_images(imgs, t, size, gap)
+
+
+def _flat_layouts(style) -> None:
+    """重排 element 链，去掉 clam 默认的 3D 凹凸层（border / 双 arrow）。
+    配色靠 lightcolor/darkcolor/bordercolor 三色同值来压平成 1px 描边。"""
+    style.layout("TButton", [("Button.button", {"sticky": "nswe", "children": [
+        ("Button.focus", {"sticky": "nswe", "children": [
+            ("Button.padding", {"sticky": "nswe", "children": [
+                ("Button.label", {"sticky": "nswe"})]})]})]})])
+    style.layout("TEntry", [("Entry.field", {"sticky": "nswe", "children": [
+        ("Entry.padding", {"sticky": "nswe", "children": [
+            ("Entry.textarea", {"sticky": "nswe"})]})]})])
+    # TCombobox 的 layout 也**不改**：把 downarrow 挪进 field 内部后，箭头会画到
+    # 边框外面（实测），默认结构才是箭头贴着输入框右侧连成一体。只换色。
+    # TSpinbox 保留 clam 的**结构**（一个 null 容器把上下箭头包成右侧一列），只改 sticky：
+    # 默认 null 是 sticky=""、箭头是 sticky="e"，于是箭头列又小又缩在中间，不贴边框。
+    # 改成 null 撑满高度、两个箭头各占一半并 nswe，才和输入框上下边齐平。
+    # （把两个箭头拆成 field 的直接子元素是错的：它们会被各自钉到对角，中间空一大截。）
+    style.layout("TSpinbox", [("Spinbox.field", {"side": "top", "sticky": "nswe", "children": [
+        ("null", {"side": "right", "sticky": "ns", "children": [
+            ("Spinbox.uparrow", {"side": "top", "sticky": "nswe"}),
+            ("Spinbox.downarrow", {"side": "bottom", "sticky": "nswe"})]}),
+        ("Spinbox.padding", {"sticky": "nswe", "children": [
+            ("Spinbox.textarea", {"sticky": "nswe"})]})]})])
+    style.layout("Treeview", [("Treeview.field", {"children": [
+        ("Treeview.border", {"children": [
+            ("Treeview.treearea", {"sticky": "nswe"})]})]})])
+    # 滚动条去掉上下箭头，只留一条可拖的 thumb
+    style.layout("Vertical.TScrollbar", [("Vertical.Scrollbar.trough", {"sticky": "ns", "children": [
+        ("Vertical.Scrollbar.thumb", {"expand": "1", "sticky": "nswe"})]})])
+    style.layout("Horizontal.TScrollbar", [("Horizontal.Scrollbar.trough", {"sticky": "we", "children": [
+        ("Horizontal.Scrollbar.thumb", {"expand": "1", "sticky": "nswe"})]})])
+    style.layout("Horizontal.TProgressbar", [("Horizontal.Progressbar.trough", {"sticky": "we", "children": [
+        ("Horizontal.Progressbar.pbar", {"sticky": "we"})]})])
+
+
+def apply_theme(style, root, t: dict, fnt: dict, rowheight: int) -> None:
+    """把 token 灌进 ttk。基底必须是 clam：vista 下这些自定义色一律不生效。"""
+    try:
+        style.theme_use("clam")
+    except tk.TclError:
+        pass
+    _flat_layouts(style)
+
+    edge, fill = t["border_strong"], t["window"]
+    style.configure(".", font=fnt["ui"], background=fill, foreground=t["text1"],
+                    fieldbackground=t["field"], bordercolor=edge, lightcolor=edge,
+                    darkcolor=edge, troughcolor=t["surface_alt"], focuscolor=t["accent"],
+                    relief="flat", borderwidth=1)
+    style.configure("TFrame", background=fill)
+    style.configure("TLabel", background=fill, foreground=t["text1"])
+    style.configure("Muted.TLabel", background=fill, foreground=t["text3"], font=fnt["sm"])
+    style.configure("Warn.TLabel", background=fill, foreground=t["warn"], font=fnt["sm"])
+    style.configure("Ok.TLabel", background=fill, foreground=t["ok"], font=fnt["sm"])
+    style.configure("Head.TLabel", background=fill, foreground=t["text1"], font=fnt["ui_b"])
+    style.configure("Pct.TLabel", background=fill, foreground=t["text2"], font=fnt["mono_b"])
+
+    # —— 按钮三层：主（accent 实底）/ 次（描边）/ 危险（红实底）——
+    style.configure("TButton", font=fnt["ui"], padding=(12, 5), borderwidth=1,
+                    background=t["surface"], foreground=t["text1"],
+                    bordercolor=edge, lightcolor=edge, darkcolor=edge)
+    style.map("TButton",
+              background=[("disabled", t["surface_alt"]), ("pressed", t["sel_bg"]),
+                          ("active", t["surface_alt"])],
+              foreground=[("disabled", t["disabled"])],
+              bordercolor=[("disabled", t["border"])],
+              lightcolor=[("disabled", t["border"])],
+              darkcolor=[("disabled", t["border"])])
+
+    def solid(suffix: str, bg: str, hover: str, fg: str = "#FFFFFF"):
+        name = f"{suffix}.TButton"
+        style.configure(name, background=bg, foreground=fg, bordercolor=bg,
+                        lightcolor=bg, darkcolor=bg, padding=(14, 5), font=fnt["ui_b"])
+        style.map(name,
+                  background=[("disabled", t["surface_alt"]), ("pressed", hover),
+                              ("active", hover)],
+                  foreground=[("disabled", t["disabled"])],
+                  bordercolor=[("disabled", t["border"])],
+                  lightcolor=[("disabled", t["border"])],
+                  darkcolor=[("disabled", t["border"])])
+
+    solid("Accent", t["accent"], t["accent_hover"])
+    solid("Danger", t["danger"], t["danger"])
+    style.configure("Ghost.TButton", background=fill, foreground=t["text2"],
+                    bordercolor=fill, lightcolor=fill, darkcolor=fill, borderwidth=0)
+    style.map("Ghost.TButton", background=[("active", t["surface_alt"]), ("pressed", t["sel_bg"])],
+              bordercolor=[("active", t["surface_alt"])],
+              lightcolor=[("active", t["surface_alt"])],
+              darkcolor=[("active", t["surface_alt"])],
+              foreground=[("disabled", t["disabled"])])
+
+    ensure_check_element(style, root, t)
+    style.configure("TCheckbutton", background=fill, foreground=t["text1"], font=fnt["ui"],
+                    padding=(2, 3))
+    style.map("TCheckbutton", background=[("active", fill)],
+              foreground=[("disabled", t["disabled"])])
+    style.configure("Sub.TCheckbutton", indent=24)
+
+    style.configure("TRadiobutton", background=fill, foreground=t["text1"], font=fnt["ui"])
+    style.configure("TLabelframe", background=fill, bordercolor=t["border"],
+                    lightcolor=t["border"], darkcolor=t["border"], borderwidth=1)
+    style.configure("TLabelframe.Label", background=fill, foreground=t["text2"],
+                    font=fnt["sm_b"])
+    style.configure("TSeparator", background=t["border"])
+    style.configure("TSizegrip", background=fill)
+
+    style.configure("TNotebook", background=fill, bordercolor=t["border"], borderwidth=1)
+    style.configure("TNotebook.Tab", font=fnt["ui"], padding=(14, 6), borderwidth=1,
+                    background=t["surface_alt"], foreground=t["text2"],
+                    bordercolor=t["border"], lightcolor=t["surface_alt"],
+                    darkcolor=t["border"])
+    style.map("TNotebook.Tab",
+              background=[("selected", t["surface"])],
+              foreground=[("selected", t["text1"])],
+              lightcolor=[("selected", t["surface"])],
+              expand=[("selected", (1, 1, 1, 0))])
+
+    style.configure("TEntry", font=fnt["ui"], padding=(6, 4), borderwidth=1,
+                    fieldbackground=t["field"], background=t["field"], foreground=t["text1"],
+                    insertcolor=t["text1"], bordercolor=edge, lightcolor=edge,
+                    darkcolor=edge, focuscolor=t["accent"])
+    style.map("TEntry",
+              bordercolor=[("focus", t["accent"])], lightcolor=[("focus", t["accent"])],
+              darkcolor=[("focus", t["accent"])], fieldbackground=[("disabled", t["surface_alt"])],
+              foreground=[("disabled", t["disabled"])])
+
+    style.configure("TCombobox", font=fnt["ui"], padding=(6, 4), arrowsize=14,
+                    fieldbackground=t["field"], background=t["field"], foreground=t["text1"],
+                    arrowcolor=t["text2"], bordercolor=edge, lightcolor=edge, darkcolor=edge)
+    style.map("TCombobox",
+              fieldbackground=[("readonly", t["field"]), ("disabled", t["surface_alt"])],
+              selectbackground=[("readonly", t["field"])],
+              selectforeground=[("readonly", t["text1"])],
+              arrowcolor=[("disabled", t["disabled"]), ("active", t["link"])])
+
+    style.configure("TSpinbox", font=fnt["mono"], padding=(4, 3), arrowsize=16,
+                    fieldbackground=t["field"], background=t["field"], foreground=t["text1"],
+                    arrowcolor=t["text2"], bordercolor=edge, lightcolor=edge, darkcolor=edge)
+    style.map("TSpinbox",
+              arrowcolor=[("active", t["link"])],
+              fieldbackground=[("readonly", t["field"])])
+
+    style.configure("Horizontal.TProgressbar", thickness=8, borderwidth=1,
+                    troughcolor=t["surface_alt"], background=t["accent"],
+                    bordercolor=t["border"], lightcolor=t["accent"], darkcolor=t["accent"],
+                    troughrelief="flat")
+    style.configure("Vertical.TScrollbar", width=12, borderwidth=0,
+                    troughcolor=fill, background=t["thumb"], bordercolor=fill,
+                    lightcolor=t["thumb"], darkcolor=t["thumb"], arrowsize=0)
+    style.configure("Horizontal.TScrollbar", height=12, borderwidth=0,
+                    troughcolor=fill, background=t["thumb"], bordercolor=fill,
+                    lightcolor=t["thumb"], darkcolor=t["thumb"], arrowsize=0)
+    for orient in ("Vertical", "Horizontal"):
+        style.map(f"{orient}.TScrollbar",
+                  background=[("active", t["thumb_hover"]), ("disabled", fill)],
+                  lightcolor=[("active", t["thumb_hover"]), ("disabled", fill)],
+                  darkcolor=[("active", t["thumb_hover"]), ("disabled", fill)])
+
+    # —— 结果表：行分隔线取代斑马纹（Tk 8.6.10+ 才有 rowseparators）——
+    style.configure("Treeview", font=fnt["ui"], rowheight=rowheight, indent=22,
+                    background=t["surface"], fieldbackground=t["surface"],
+                    foreground=t["text1"], bordercolor=t["border"],
+                    lightcolor=t["border"], darkcolor=t["border"],
+                    rowseparators=t["border"], borderwidth=1)
+    style.map("Treeview",
+              background=[("selected", t["sel_bg"])],
+              foreground=[("selected", t["sel_text"])])
+    style.configure("Treeview.Heading", font=fnt["head"], padding=(6, 5), borderwidth=1,
+                    relief="flat", background=t["surface_alt"], foreground=t["text2"],
+                    bordercolor=t["border_strong"], lightcolor=t["border_strong"],
+                    darkcolor=t["border_strong"])
+    style.map("Treeview.Heading",
+              background=[("active", t["sel_bg"])],
+              foreground=[("active", t["link"])],
+              lightcolor=[("active", t["sel_bg"])], darkcolor=[("active", t["sel_bg"])])
+
+    root.configure(bg=fill)
+    try:
+        root.option_add("*TCombobox*Listbox*Background", t["surface"])
+        root.option_add("*TCombobox*Listbox*Foreground", t["text1"])
+        root.option_add("*TCombobox*Listbox*selectBackground", t["sel_bg"])
+        root.option_add("*TCombobox*Listbox*selectForeground", t["sel_text"])
+    except tk.TclError:
+        pass
+
+
+def style_popdown(combobox, t: dict) -> None:
+    """Combobox 的下拉是首次点开才建的 tk.Listbox，option_add 够不到，只能事后染色。"""
+    try:
+        path = f"{combobox._w}.popdown"
+        combo = combobox.tk.call("winfo", "children", path)
+        if not combo:
+            return
+        for child in str(combo).split():
+            try:
+                lb = combobox.tk.call("winfo", "children", f"{path}.{child}")
+            except tk.TclError:
+                continue
+            for name in str(lb).split():
+                try:
+                    combobox.tk.call(f"{path}.{child}.{name}", "configure",
+                                     "-background", t["surface"], "-foreground", t["text1"],
+                                     "-selectbackground", t["sel_bg"],
+                                     "-selectforeground", t["sel_text"],
+                                     "-highlightbackground", t["border_strong"])
+                except tk.TclError:
+                    pass
+    except tk.TclError:
+        pass
+
+
+# --------------------------------------------------------------------------
+# 结果表：路径中段省略
+# --------------------------------------------------------------------------
+def middle_ellipsis(text: str, font, max_px: int, tail_ratio: float = 0.55) -> str:
+    """按像素把中间裁掉，保头保尾（尾部是文件名，最该看清）。
+    二分查找保留字符数，一次 measure 都不浪费在长路径的逐字符试探上。"""
+    if not text or max_px <= 8 or font.measure(text) <= max_px:
+        return text
+    n = len(text)
+    lo, hi = 1, n - 1
+    best = "…"
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        keep_tail = max(1, int(mid * tail_ratio))
+        keep_head = max(1, mid - keep_tail)
+        cand = text[:keep_head] + "…" + text[n - keep_tail:]
+        if font.measure(cand) <= max_px:
+            best = cand
+            lo = mid + 1
+        else:
+            hi = mid - 1
+    return best
 
 
 # --------------------------------------------------------------------------
@@ -2080,17 +2940,38 @@ class App:
     def __init__(self, master: tk.Tk | None = None) -> None:
         self.root = master or tk.Tk()
         self.root.title(APP_TITLE)
-        self.root.geometry("1320x780")
-        self.root.minsize(980, 580)
+        self.root.geometry("1320x880")
+        self.root.minsize(980, 640)
 
         self.queue: queue.Queue = queue.Queue()
-        self.stop_event = threading.Event()
+        self.gate = ScanGate()          # 停止 + 暂停的统一闸门（duck-type 兼容 Event）
         self.worker: threading.Thread | None = None
         self.menu_item = None
         self.result: ScanResult | None = None
         self.lazy_note = ""                                # 结果集折叠时的提示（拼进摘要）
         self.group_meta: dict[str, tuple[str, int]] = {}   # tree item -> (类型, 组号)
-        self._lazy_nodes: dict = {}      # 懒加载：组节点 -> 「插入该组文件行」的函数
+        self._lazy_nodes: dict = {}      # tree item -> 「插入该组文件行」的函数
+        self._full_path: dict = {}       # tree item -> 未省略的完整路径（只显示时裁）
+        self._group_safe: dict = {}      # 组节点 -> 该组「可安全删除」的副本路径
+        self._note: dict = {}            # 行节点 -> 补充说明（悬停提示用，如合集收录位置）
+        self._zebra = 0                  # 斑马纹按全表文件行序号取模（组内取模会跨组错乱）
+        self._tip = None                 # 悬停提示的 Toplevel
+        self._tip_node = ""
+        self._tip_job = None
+        self._ellipsize_job = None       # 列宽变化后重算省略的去抖句柄
+
+        # 界面偏好：主题模式与密度存 ui_prefs.json，坏了/没有就走默认
+        prefs = load_ui_prefs()
+        self.theme_mode = prefs.get("theme") if prefs.get("theme") in ("system", "light",
+                                                                       "dark") else "system"
+        try:
+            self.rowheight = int(prefs.get("density", DEFAULT_DENSITY))
+        except (TypeError, ValueError):
+            self.rowheight = DEFAULT_DENSITY
+        self.style = ttk.Style(self.root)   # 必须显式传 root：无参的 Style() 会绑到上一个解释器
+
+        self.fnt = build_fonts(self.root)
+        self.t = DARK if resolve_dark(self.theme_mode) else LIGHT
 
         self.folder_var = tk.StringVar()
         self.sub_var = tk.BooleanVar(value=True)
@@ -2115,6 +2996,11 @@ class App:
         self.dense_interval_var = tk.StringVar(value="2")
         # 解码方式：auto / gpu / cpu（见 wants_gpu、route_bytes_for）
         self.decode_var = tk.StringVar(value=DECODE_MODES[0][0])
+        # 外观：主题模式与表格密度（存进 ui_prefs.json，见 save_ui_prefs）
+        self.theme_var = tk.StringVar(
+            value=next(text for text, code in THEME_MODES if code == self.theme_mode))
+        self.density_var = tk.StringVar(
+            value=next((text for text, px in DENSITY if px == self.rowheight), "标准"))
 
         self._build_ui()
 
@@ -2127,55 +3013,72 @@ class App:
             self.meta_fuzzy_var.set(False)
             self.similar_var.set(False)
             self.dense_var.set(False)
-            self.status_var.set("提示：未检测到 OpenCV（cv2），功能一「名字+大小+时长 三同」与功能二「视频内容对比」已禁用；"
-                                "内容查重与同名分组不受影响")
+            self.status_var.set("提示：未检测到 OpenCV（cv2），功能一「名字+大小+时长 三同」与"
+                                "功能二「视频内容对比」已禁用；内容查重与同名分组不受影响。"
+                                "装上后重启即可启用：pip install opencv-python")
 
+        self._closing = False                  # 关窗收尾中：等 worker 落盘后再退
+        self._close_deadline = 0.0
+        self._resume_ckpt: dict | None = None  # 当前可用的断点续扫存档
+        self.root.protocol("WM_DELETE_WINDOW", self._on_close)
         self.root.after(100, self._poll_queue)
+        self._offer_resume()          # 有未完成的扫描存档就显示继续/丢弃横幅
 
     # ---------------- 界面搭建 ----------------
     def _build_ui(self) -> None:
-        """外观：仿桌面工具的分区卡片式布局。只动表现层，
+        """外观：clam 扁平主题 + 分区卡片式布局。只动表现层，
         所有被测钩子（tree / status_var / group_meta / _lazy_nodes / 各 *_chk、*_var、
         btn_start / btn_stop / progress / decode_box / ffmpeg_hint）保持原名不变。"""
-        style = ttk.Style()
-        try:
-            style.theme_use("vista")
-        except tk.TclError:
-            pass
-        base = ("Microsoft YaHei UI", 10)
-        small = ("Microsoft YaHei UI", 9)
-        style.configure(".", font=base)
-        style.configure("Treeview", rowheight=25, font=base)
-        style.configure("Treeview.Heading", font=("Microsoft YaHei UI", 9, "bold"))
-        style.configure("TButton", padding=(10, 4))
-        style.configure("Accent.TButton", padding=(16, 5), font=("Microsoft YaHei UI", 10, "bold"))
-        style.configure("TCheckbutton", font=base)
-        # 注意：vista 主题下自设 Frame/Label 背景色不一定画得出来，所以分区靠 Labelframe 的
-        # 边框与标题，弱化文字只靠前景色，避免「半白半灰」的花屏。
-        style.configure("TLabelframe", borderwidth=1, relief="solid", padding=(8, 4))
-        style.configure("TLabelframe.Label", font=("Microsoft YaHei UI", 9, "bold"),
-                        foreground="#2c3e50")
-        style.configure("Muted.TLabel", foreground="#6b7280", font=small)
-        style.configure("TNotebook.Tab", padding=(14, 6), font=base)
+        self._theme_now(repaint=False)
+        style = self.style
+        base, small = self.fnt["ui"], self.fnt["sm"]
+
+        # 卡片分区靠 Labelframe 的描边与标题；卡片内部与窗口同色，
+        # 这样里面的 Label/Checkbutton 不必逐个指定 background 也不会花屏。
+        style.configure("TLabelframe", padding=(10, 6))
 
         wrap = ttk.Frame(self.root)
         wrap.pack(fill="both", expand=True, padx=8, pady=(8, 0))
 
-        # ===== 顶部：文件夹选择 + 开始/停止（独立卡片，最显眼）=====
+        # ===== 顶部：左边扫描动作，右边全局外观，中间一条竖分隔线隔开 =====
         top = ttk.Frame(wrap)
-        top.pack(fill="x", padx=8, pady=8)
-        ttk.Label(top, text="文件夹", style="Muted.TLabel").pack(side="left", padx=(6, 6))
+        top.pack(fill="x", padx=8, pady=(4, 10))
+        # side="right" 先 pack 的靠最右：视觉顺序是 分隔线 · 密度 · 主题
+        self.theme_box = ttk.Combobox(top, textvariable=self.theme_var, width=10,
+                                      state="readonly", values=[x for x, _ in THEME_MODES])
+        self.theme_box.pack(side="right", padx=(0, 2))
+        self.theme_box.bind("<<ComboboxSelected>>", self._on_theme_mode)
+        ttk.Label(top, text="主题", style="Muted.TLabel").pack(side="right", padx=(0, 5))
+        self.density_box = ttk.Combobox(top, textvariable=self.density_var, width=6,
+                                        state="readonly", values=[x for x, _ in DENSITY])
+        self.density_box.pack(side="right", padx=(0, 2))
+        self.density_box.bind("<<ComboboxSelected>>", self._on_density)
+        ttk.Label(top, text="密度", style="Muted.TLabel").pack(side="right", padx=(10, 5))
+        ttk.Separator(top, orient="vertical").pack(side="right", fill="y", padx=(0, 14))
+        ttk.Label(top, text="文件夹", style="Muted.TLabel").pack(side="left", padx=(0, 6))
         entry = ttk.Entry(top, textvariable=self.folder_var, font=base)
-        entry.pack(side="left", fill="x", expand=True, padx=(0, 8))
+        entry.pack(side="left", fill="x", expand=True, padx=(0, 10))
         ttk.Button(top, text="选择文件夹…", command=self.choose_folder).pack(side="left", padx=(0, 6))
         self.btn_start = ttk.Button(top, text="开始扫描", command=self.start_scan,
                                     style="Accent.TButton")
         self.btn_start.pack(side="left", padx=(0, 6))
         self.btn_stop = ttk.Button(top, text="停止", command=self.stop_scan, state="disabled")
-        self.btn_stop.pack(side="left", padx=(0, 6))
+        self.btn_stop.pack(side="left")
+        self.btn_pause = ttk.Button(top, text="暂停", command=self.toggle_pause, state="disabled")
+        self.btn_pause.pack(side="left", padx=(6, 0))
+
+        # ===== 断点续扫横幅：启动时检测到未完成扫描才显示（默认不 pack） =====
+        self.resume_bar = ttk.Frame(wrap)
+        self.resume_label = ttk.Label(self.resume_bar, text="", style="Muted.TLabel")
+        self.resume_label.pack(side="left", fill="x", expand=True)
+        ttk.Button(self.resume_bar, text="继续上次扫描",
+                   command=self._resume_scan).pack(side="right")
+        ttk.Button(self.resume_bar, text="丢弃",
+                   command=self._discard_checkpoint).pack(side="right", padx=(0, 6))
 
         # ===== 选项区：三个功能块各一张卡片，横向排布 =====
         opts = ttk.Frame(wrap)
+        self.opts_frame = opts
         opts.pack(fill="x", padx=8, pady=(0, 6))
         opts.columnconfigure(1, weight=1)
         opts.columnconfigure(2, weight=2)
@@ -2246,30 +3149,70 @@ class App:
             ttk.Spinbox(grid, from_=lo, to=hi, width=5, textvariable=var,
                         justify="center").grid(row=r, column=1, sticky="w", pady=2)
         pf = ttk.Frame(params)
-        pf.grid(row=1, column=0, sticky="w", padx=8, pady=(2, 6))
+        pf.grid(row=1, column=0, sticky="w", padx=8, pady=(2, 2))
         ttk.Label(pf, text="逐帧解码", style="Muted.TLabel").pack(side="left", padx=(0, 6))
-        self.decode_box = ttk.Combobox(pf, textvariable=self.decode_var, width=36,
+        self.decode_box = ttk.Combobox(pf, textvariable=self.decode_var,
+                                       width=self._fit_combo_width(
+                                           [label for label, _ in DECODE_MODES]),
                                        state="readonly",
                                        values=[label for label, _ in DECODE_MODES])
         self.decode_box.pack(side="left")
+        self.decode_box.bind("<<ComboboxSelected>>", lambda _e: self._update_decode_hint())
+        # 不设 wraplength：提示就一行，让卡片按内容长，比强行折行后三张卡高矮不齐好
+        self.decode_hint = ttk.Label(params, text="", style="Muted.TLabel", justify="left")
+        self.decode_hint.grid(row=2, column=0, sticky="w", padx=8)
+        self._update_decode_hint()
         self.ffmpeg_hint = ttk.Label(params, text="", style="Muted.TLabel", justify="left",
                                      wraplength=460)
         self.ffmpeg_hint.grid(row=3, column=0, sticky="w", padx=8, pady=(0, 6))
         ff = find_ffmpeg()
-        if ff:
-            self.ffmpeg_hint.configure(
-                text="已找到 ffmpeg.exe：顺序解码提速、低优先级不抢前台")
-        else:
-            self.ffmpeg_hint.configure(
-                foreground="#b36b00",
-                text="未找到 ffmpeg.exe：把它放到本工具同目录，可大幅提速并降低 CPU 占用")
+        self.ffmpeg_ok = bool(ff)
+        self._update_ffmpeg_hint()
 
-        # ===== 结果区：上方工具条（排序 + 查找），表头可点排序 =====
+        # ===== 结果区：摘要条 + 工具条（排序 / 查找 / 批量动作）+ 表格 =====
         mid = ttk.Frame(wrap)
         mid.pack(fill="both", expand=True, padx=8, pady=(0, 6))
+        mid.columnconfigure(0, weight=1)
+        mid.rowconfigure(2, weight=1)
+
+        # —— 摘要条：把「能释放多少 / 有几组还不敢删」抬到决策位 ——
+        # 三组数字统一「标签在前、数值在后、等距分栏」，数值用等宽字体才压得住纵向扫读
+        self.summary_bar = tk.Frame(mid, highlightthickness=1)
+        self.summary_bar.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 6))
+        self.stat_widgets = []
+        for key, caption, tip in (
+                ("free", "可释放", "只统计「内容完全相同」的重复文件里，每组保留一份之后多出来的体积；"
+                 "功能一与功能二的组不计入"),
+                ("groups", "结果组", "四个功能加起来的分组总数"),
+                ("pending", "待确认组（功能一）",
+                 "功能一里结论是「未校验内容」或「内容不同」的组数 —— 这些不能只留一个，"
+                 "得人工看")):
+            cap = tk.Label(self.summary_bar, text=caption, font=self.fnt["sm"], anchor="e")
+            cap.pack(side="left", padx=(18, 6), pady=6)
+            lab = tk.Label(self.summary_bar, text="—", font=self.fnt["stat"], anchor="w")
+            lab.pack(side="left")
+            for w in (lab, cap):   # 口径说明挂在悬停提示上：摘要条只放数字和短标签
+                w.bind("<Enter>", lambda e, txt=tip: self._show_text_tip(
+                    txt, e.x_root, e.y_root))
+                w.bind("<Leave>", self._hide_tip)
+            self.stat_widgets.append((key, lab, cap, tip))
+        self.stat_free, self.stat_groups, self.stat_pending = (
+            (w[1], w[2]) for w in self.stat_widgets)
+        # 中间这段空档说「Delete / 移入回收站 现在会作用于什么」，免得只有右侧两个按钮孤零零
+        self.sel_var = tk.StringVar(value="")
+        self.sel_label = tk.Label(self.summary_bar, textvariable=self.sel_var,
+                                  font=self.fnt["sm"], anchor="w")
+        self.sel_label.pack(side="left", fill="x", expand=True, padx=(18, 12))
+        # 危险动作放最右、和上面的安全动作拉开一段距离（side=right 先 pack 的靠边）
+        self.btn_del = ttk.Button(self.summary_bar, text="移入回收站",
+                                  style="Danger.TButton", command=self.menu_delete)
+        self.btn_del.pack(side="right", padx=(0, 12), pady=4)
+        self.btn_keep = ttk.Button(self.summary_bar, text="选中可安全删除的副本",
+                                   command=self.select_deletable_copies)
+        self.btn_keep.pack(side="right", padx=(0, 26), pady=4)
 
         toolbar = ttk.Frame(mid)
-        toolbar.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 4))
+        toolbar.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(0, 4))
         ttk.Label(toolbar, text="排序", style="Muted.TLabel").pack(side="left", padx=(2, 6))
         sort_box = ttk.Combobox(toolbar, textvariable=self.sort_var, width=17, state="readonly",
                                 values=["大小降序（大 → 小）", "大小升序（小 → 大）"])
@@ -2282,47 +3225,37 @@ class App:
         self.filter_entry.bind("<KeyRelease>", lambda _e: self.apply_filter())
         self.filter_entry.bind("<Escape>", lambda _e: (self.filter_var.set(""),
                                                         self.apply_filter()))
-        ttk.Label(toolbar, text="（命中行标黄；按表头可再排序）",
-                  style="Muted.TLabel").pack(side="left", padx=(8, 0))
-        for text, cmd in reversed([("清空指纹缓存", self.clear_cache),
+        self.filter_hint = ttk.Label(toolbar, text="（命中行标黄；按表头可再排序）",
+                                     style="Muted.TLabel")
+        self.filter_hint.pack(side="left", padx=(8, 0))
+        for text, cmd in reversed([("清空缓存", self.clear_cache),
                                    ("复制结果", self.copy_report),
                                    ("导出报告(CSV)", self.export_csv)]):
             ttk.Button(toolbar, text=text, command=cmd).pack(side="right", padx=(0, 5))
 
-        columns = ("size", "bytes", "info", "path")
-        self.tree = ttk.Treeview(mid, columns=columns, show="tree headings",
+        self.tree = ttk.Treeview(mid, columns=COLUMNS, show="tree headings",
                                  selectmode="extended")
         self.tree.heading("#0", text="文件 / 分组", anchor="w")
-        self._column_defs = {
-            "size": ("大小", "e"), "bytes": ("字节数", "e"),
-            "info": ("分辨率/时长/相似度", "w"), "path": ("完整路径", "w"),
-        }
-        for cid, (text, anchor) in self._column_defs.items():
-            self.tree.heading(cid, text=text, anchor=anchor,
+        self._column_defs = COLUMN_DEFS
+        for cid in COLUMNS:
+            text, anchor = COLUMN_DEFS[cid]
+            self.tree.heading(cid, text=heading_label(cid), anchor=anchor,
                               command=lambda c=cid: self.sort_by_column(c))
-        self.tree.column("#0", width=480, minwidth=200)
-        self.tree.column("size", width=92, anchor="e", stretch=False)
-        self.tree.column("bytes", width=110, anchor="e", stretch=False)
-        self.tree.column("info", width=230, anchor="w", stretch=False)
-        self.tree.column("path", width=480, minwidth=200)
+            self.tree.column(cid, width=COLUMN_WIDTHS[cid], anchor=anchor,
+                             stretch=(cid == "path"),
+                             minwidth=120 if cid == "path" else 60)
+        self.tree.column("#0", width=TREE_ROOT_WIDTH, minwidth=200, stretch=False)
 
         vsb = ttk.Scrollbar(mid, orient="vertical", command=self.tree.yview)
         hsb = ttk.Scrollbar(mid, orient="horizontal", command=self.tree.xview)
         self.tree.configure(yscrollcommand=vsb.set, xscrollcommand=hsb.set)
-        self.tree.grid(row=1, column=0, sticky="nsew")
-        vsb.grid(row=1, column=1, sticky="ns")
-        hsb.grid(row=2, column=0, sticky="ew")
-        mid.rowconfigure(1, weight=1)
+        self.tree.grid(row=2, column=0, sticky="nsew")
+        vsb.grid(row=2, column=1, sticky="ns")
+        hsb.grid(row=3, column=0, sticky="ew")
+        mid.rowconfigure(2, weight=1)
         mid.columnconfigure(0, weight=1)
 
-        self.tree.tag_configure("section", background="#dce9ff",
-                                font=("Microsoft YaHei UI", 10, "bold"), foreground="#14315c")
-        self.tree.tag_configure("group", background="#eef4ff",
-                                font=("Microsoft YaHei UI", 9, "bold"), foreground="#22406b")
-        self.tree.tag_configure("file", foreground="#1f2d3d")
-        self.tree.tag_configure("file_alt", background="#f7f9fc", foreground="#1f2d3d")
-        self.tree.tag_configure("matched", background="#fff4c2")
-        self.tree.tag_configure("dim", foreground="#9aa3ad")
+        # 行的 tag 配色全部由 _repaint() 按当前主题下发（换主题时要整批重下）
 
         self.tree.bind("<Double-1>", self.on_double_click)
         self.tree.bind("<Button-3>", self.on_right_click)
@@ -2331,6 +3264,12 @@ class App:
         self.tree.bind("<Next>", self._key_expand)
         self.tree.bind("<Delete>", lambda _e: self.menu_delete())
         self.tree.bind("<Return>", lambda _e: self.menu_open())
+        self.tree.bind("<<TreeviewSelect>>", lambda _e: self._update_del_count())
+        self.tree.bind("<Motion>", self._on_tree_motion)
+        self.tree.bind("<Leave>", self._hide_tip)
+        self.tree.bind("<Button-1>", lambda _e: self._hide_tip(), add="+")
+        self.tree.bind("<MouseWheel>", lambda _e: self._hide_tip(), add="+")
+        self.tree.bind("<Configure>", self._on_tree_configure)
 
         self._sort_col = None
         self._sort_desc = True
@@ -2354,22 +3293,259 @@ class App:
                                         value=0)
         self.progress.pack(side="right", padx=(8, 10))
         self.pct_var = tk.StringVar(value="")
-        ttk.Label(bottom, textvariable=self.pct_var, style="Muted.TLabel",
-                  width=5, anchor="e").pack(side="right")
+        self.pct_label = ttk.Label(bottom, textvariable=self.pct_var, style="Pct.TLabel",
+                                   width=5, anchor="e")
+        self.pct_label.pack(side="right")
         ttk.Label(bottom, textvariable=self.status_var, anchor="w", justify="left",
                   style="Muted.TLabel", wraplength=1000).pack(side="left", fill="x",
                                                               expand=True, padx=(6, 8))
 
         # 提示（挂在 wrap 里：root 默认底色是系统灰，与卡片区会有色差）
-        tip = ttk.Label(
+        self.tip_label = ttk.Label(
             wrap,
-            text="提示：双击行打开文件；右键可打开所在文件夹 / 复制路径 / 删除（移入回收站，先确认）；"
-                 "点表头排序，「结果内查找」过滤；Ctrl+C 复制，Delete 删除，PageUp/PageDown 整组展开。",
-            style="Muted.TLabel", justify="left",
+            text="提示：双击打开文件 · 右键打开所在文件夹 / 复制 / 删除 · 点表头排序 · 「结果内查找」过滤 · "
+                 "Ctrl+C 复制 · Delete 删除 · PageUp/PageDown 整组展开 · 悬停 0.4 秒看完整路径",
+            style="Muted.TLabel", justify="left", wraplength=1290,
         )
-        tip.pack(fill="x", padx=8, pady=(0, 8))
+        self.tip_label.pack(fill="x", padx=8, pady=(0, 8))
+        self._repaint()
+
+    # ---------------- 主题 ----------------
+    def _theme_now(self, repaint: bool = True) -> None:
+        self.t = DARK if resolve_dark(self.theme_mode) else LIGHT
+        apply_theme(self.style, self.root, self.t, self.fnt, self.rowheight)
+        apply_titlebar(self.root, self.t["titlebar_dark"])
+        if repaint:
+            self._repaint()
+
+    def _repaint(self) -> None:
+        """样式表覆盖不到的部分：经典 tk 控件（摘要条、右键菜单）与 Treeview tag。
+        换主题时整段重跑一遍，所以颜色不能写死在别处。"""
+        t, fnt = self.t, self.fnt
+        if not hasattr(self, "tree"):
+            return                       # _build_ui 还没搭完，搭完会再调一次
+        self.menu.configure(bg=t["surface"], fg=t["text1"], activebackground=t["sel_bg"],
+                            activeforeground=t["sel_text"], selectcolor=t["surface"],
+                            borderwidth=0, relief="flat", font=fnt["ui"])
+        self.summary_bar.configure(bg=t["surface"], highlightbackground=t["border"])
+        for _key, lab, cap, _tip in self.stat_widgets:
+            lab.configure(bg=t["surface"], fg=t["text1"], font=fnt["stat"])
+            cap.configure(bg=t["surface"], fg=t["text3"], font=fnt["sm"])
+        self.sel_label.configure(bg=t["surface"], fg=t["text3"], font=fnt["sm"])
+        self.stat_pending[0].configure(fg=t["warn"])
+        self._update_ffmpeg_hint()
+        self.tree.tag_configure("section", font=fnt["sec"], background=t["surface_alt"],
+                                foreground=t["text1"])
+        for tag in ("file", "file_alt"):
+            self.tree.tag_configure(tag, font=fnt["ui"], foreground=t["text1"])
+        self.tree.tag_configure("file_alt", font=fnt["ui"], foreground=t["text1"],
+                                background=t["surface_alt"])
+        self.tree.tag_configure("matched", font=fnt["ui"], background=t["hit_bg"],
+                                foreground=t["hit_text"])
+        self.tree.tag_configure("dim", font=fnt["ui"], foreground=t["disabled"])
+        for tag, fg, bg in (("v_ok", "ok", "ok_bg"), ("v_warn", "warn", "warn_bg"),
+                            ("v_info", "info", "info_bg"),
+                            ("v_plain", "text1", "surface")):
+            # 组行按「结论」整行上色：Treeview 不能逐单元格着色，而结论恰好只在组行上出现
+            self.tree.tag_configure(tag, font=fnt["ui_b"], background=t[bg], foreground=t[fg])
+        self.tree.tag_configure("v_hit", font=fnt["ui_b"], background=t["hit_bg"],
+                                foreground=t["hit_text"])
+        for box in (self.theme_box, self.density_box, self.decode_box):
+            style_popdown(box, t)
+
+    def _on_theme_mode(self, _event=None) -> None:
+        code = dict(THEME_MODES).get(self.theme_var.get(), "system")
+        self.theme_mode = code
+        save_ui_prefs({"theme": code, "density": self.rowheight})
+        self._theme_now()
+
+    def _on_density(self, _event=None) -> None:
+        px = dict(DENSITY).get(self.density_var.get(), DEFAULT_DENSITY)
+        self.rowheight = px
+        save_ui_prefs({"theme": self.theme_mode, "density": px})
+        self.style.configure("Treeview", rowheight=px)
+
+    def _update_ffmpeg_hint(self) -> None:
+        if not hasattr(self, "ffmpeg_hint"):
+            return
+        if self.ffmpeg_ok:
+            self.ffmpeg_hint.configure(
+                style="Ok.TLabel",
+                text="✓ 已找到 ffmpeg.exe：顺序解码提速、低优先级不抢前台")
+        else:
+            self.ffmpeg_hint.configure(
+                style="Warn.TLabel",
+                text="⚠ 未找到 ffmpeg.exe：把它放到本工具同目录，可大幅提速并降低 CPU 占用")
+
+    def _update_decode_hint(self) -> None:
+        if hasattr(self, "decode_hint"):
+            self.decode_hint.configure(
+                text="· " + DECODE_HINTS.get(self._decode_code(), ""))
+
+    # ---------------- 结果表：路径省略与悬停提示 ----------------
+    def _fit_combo_width(self, texts, extra: int = 4) -> int:
+        """ttk 的 width 单位是「字体里 0 的宽度」，中文选项按它算必然不够宽（v0.2.2 起
+        「逐帧解码」的长选项一直被裁）。用真实像素量一遍再换算，多留箭头和余量。"""
+        f = self.fnt["ui"]
+        unit = max(1, f.measure("0"))
+        widest = max((f.measure(x) for x in texts), default=0)
+        return max(6, (widest + 8) // unit + extra)
+
+    def _path_cell(self, path: str, width: int | None = None) -> str:
+        return middle_ellipsis(path, self.fnt["ui"],
+                               (width or self.tree.column("path", "width")) - 16)
+
+    def _set_path_cell(self, node: str, width: int | None = None) -> None:
+        full = self._full_path.get(node)
+        if not full or not self.tree.exists(node):
+            return
+        vals = list(self.tree.item(node, "values"))
+        vals[COL_IDX["path"]] = self._path_cell(full, width)
+        self.tree.item(node, values=vals)
+
+    def _on_tree_configure(self, _event=None) -> None:
+        """拖动列宽时只在停下后重算一次，且只重算视口里看得见的行。"""
+        if self._ellipsize_job:
+            self.root.after_cancel(self._ellipsize_job)
+        self._ellipsize_job = self.root.after(200, self._reellipsize_visible)
+
+    def _reellipsize_visible(self) -> None:
+        self._ellipsize_job = None
+        if not hasattr(self, "tree"):
+            return
+        width = self.tree.column("path", "width")
+        nodes = list(self._full_path)
+        # bbox 全拿不到 = 窗口还没映射，此时「看得见」这件事无从判断，就全部重算；
+        # 真正在用的时候窗口必然已映射，走下面的只算视口内行的快路径。
+        visible = [n for n in nodes if self.tree.bbox(n) is not None]
+        for node in (visible or nodes):
+            self._set_path_cell(node, width)
+
+    def _hide_tip(self, _event=None) -> None:
+        if self._tip_job:
+            self.root.after_cancel(self._tip_job)
+            self._tip_job = None
+        if self._tip is not None:
+            try:
+                self._tip.destroy()
+            except tk.TclError:
+                pass
+            self._tip = None
+
+    def _on_tree_motion(self, event) -> None:
+        node = self.tree.identify_row(event.y)
+        if self._tip_job:
+            self.root.after_cancel(self._tip_job)
+            self._tip_job = None
+        if not node or (self._tip is not None and self._tip_node == node):
+            return
+        self._tip_node = node
+        self._tip_job = self.root.after(400, lambda: self._show_tip(node, event))
+
+    def _tip_text(self, node: str) -> str:
+        """文件行给完整路径（外加收录位置等补充说明）；组行给被拆出去的那句解释；
+        分区行不提示。"""
+        vals = self.tree.item(node, "values")
+        parts = []
+        full = self._full_path.get(node)
+        if full:
+            parts.append(full)
+        elif vals and vals[COL_IDX["path"]]:
+            parts.append(str(vals[COL_IDX["path"]]).strip())
+        if self._note.get(node):
+            parts.append(self._note[node])
+        return "\n".join(parts)
+
+    def _show_tip(self, node: str, event) -> None:
+        self._tip_job = None
+        if not self.tree.exists(node):
+            return
+        text = self._tip_text(node)
+        if not text:
+            return
+        self._show_text_tip(text, event.x_root, event.y_root)
+
+    def _show_text_tip(self, text: str, x_root: int, y_root: int) -> None:
+        self._hide_tip()
+        top = tk.Toplevel(self.root)
+        top.wm_overrideredirect(True)
+        top.wm_geometry(f"+{x_root + 14}+{y_root + 18}")
+        t = self.t
+        tk.Label(top, text=text, justify="left", background=t["surface_alt"],
+                 foreground=t["text1"], font=self.fnt["sm"], padx=8, pady=4,
+                 borderwidth=1, relief="solid", highlightbackground=t["border_strong"],
+                 wraplength=460).pack()
+        self._tip = top
+
+    # ---------------- 摘要条与批量选择 ----------------
+    def _update_summary(self) -> None:
+        res = self.result
+        if res is None:
+            free, groups, pending = "—", "—", "—"
+        else:
+            free = human_size(res.wasted_bytes)
+            groups = str(len(res.meta_groups) + len(res.content_groups)
+                         + len(res.name_groups) + len(res.video_groups))
+            pending = str(sum(1 for g in res.meta_groups if g["verified"] != "identical"))
+        self.stat_free[0].configure(text=free)
+        self.stat_groups[0].configure(text=groups)
+        self.stat_pending[0].configure(text=pending)
+        self._update_del_count()
+
+    def _update_del_count(self) -> None:
+        """右侧红色按钮上的 N，和中间那句「Delete 现在会作用于什么」——两处必须同一个口径。"""
+        if not hasattr(self, "tree"):
+            return
+        paths = self._selected_paths()
+        sizes = {}
+        for item, meta in self.group_meta.items():
+            if len(meta) == 3 and self.tree.exists(item):
+                raw = str(self.tree.item(item, "values")[COL_IDX["bytes"]]).replace(",", "")
+                try:
+                    sizes[meta[2]] = int(raw)
+                except ValueError:
+                    pass
+        total = sum(sizes.get(p, 0) for p in paths)
+        self.btn_del.configure(text=f"移入回收站 ({len(paths)})" if paths else "移入回收站")
+        if not paths:
+            self.sel_var.set("未选中任何行")
+        else:
+            self.sel_var.set(f"已选 {len(paths)} 个文件 · {human_size(total)}"
+                             "　Delete 或右侧按钮即作用于这些（移入回收站，会先弹确认）")
+
+    def select_deletable_copies(self) -> None:
+        """每组只保留体积最大的一份，选中其余 —— 且只对「逐字节相同」的组动手。
+        内容不同或未校验的组一律不碰，那种判断得由人来做。
+
+        同一个文件经常同时出现在功能一组和内容重复组里（同一份数据的两种说法），
+        所以必须按**路径**去重：不然一个文件被算成两个副本，摘要里的可释放体积直接翻倍。"""
+        nodes: list[str] = []
+        seen: set[str] = set()
+        for group, paths in list(self._group_safe.items()):
+            if not paths or not self.tree.exists(group):
+                continue
+            self._paths_of(group)          # 懒加载：先把这一组的文件行补插出来
+            want = set(paths)
+            for child in self.tree.get_children(group):
+                meta = self.group_meta.get(child)
+                if not meta or len(meta) != 3 or meta[2] not in want or meta[2] in seen:
+                    continue
+                seen.add(meta[2])
+                nodes.append(child)
+        if not nodes:
+            self.status_var.set("没有「逐字节相同」的多余副本可以自动选中；"
+                                "内容不同或未校验的组需要人工判断")
+            return
+        self.tree.selection_set(nodes)
+        self._update_del_count()
+        total = sum(int(str(self.tree.item(n, "values")[COL_IDX["bytes"]]).replace(",", "") or 0)
+                    for n in nodes)
+        self.status_var.set(f"已选中 {len(nodes)} 个可安全删除的副本"
+                            f"（每组保留最大者，共 {human_size(total)}）；"
+                            "确认无误后按 Delete 或点「移入回收站」")
 
     # ---------------- 表现层小工具（列排序 / 过滤 / 键盘展开） ----------------
+
     def sort_by_column(self, col: str) -> None:
         """点表头按该列给「文件行」排序。组/分区节点留在原位，只有其中没有孩子的文件行按列重排——
         既给了「哪个该留」最需要的排序视角（大小/字节/路径），又不动树形层级。"""
@@ -2379,11 +3555,14 @@ class App:
         else:
             self._sort_col, self._sort_desc = col, True
         key = "bytes" if col in ("size", "bytes") else col   # 大小列按字节数排（数值序）
-        cols = ("size", "bytes", "info", "path")
 
         def sortval(node):
+            if key == "path":
+                # 显示用的是中段省略后的串，排序必须按原始完整路径，否则顺序会漂
+                return (1, self._full_path.get(node, "").casefold())
             vals = self.tree.item(node, "values")
-            raw = vals[cols.index(key)] if len(vals) > cols.index(key) else ""
+            idx = COL_IDX[key]
+            raw = vals[idx] if len(vals) > idx else ""
             if key == "bytes":
                 try:
                     return (0, int(str(raw).replace(",", "")))
@@ -2406,12 +3585,12 @@ class App:
 
         walk("")
         arrow = " ▼" if self._sort_desc else " ▲"
-        text, anchor = self._column_defs[col]
-        self.tree.heading(col, text=text + arrow, anchor=anchor)
+        anchor = self._column_defs[col][1]
+        self.tree.heading(col, text=heading_label(col, arrow), anchor=anchor)
 
     def _reset_headings(self) -> None:
-        for cid, (text, anchor) in self._column_defs.items():
-            self.tree.heading(cid, text=text, anchor=anchor)
+        for cid, (_text, anchor) in self._column_defs.items():
+            self.tree.heading(cid, text=heading_label(cid), anchor=anchor)
 
     def apply_filter(self) -> None:
         """「结果内查找」：文件行的文件名或完整路径含关键字 → 标黄并展开父链，
@@ -2428,7 +3607,7 @@ class App:
                 continue
             vals = self.tree.item(node, "values")
             hay = (self.tree.item(node, "text") + " "
-                   + str(vals[-1] if vals else "")).casefold()
+                   + self._full_path.get(node, str(vals[-1] if vals else ""))).casefold()
             if needle in hay:
                 self.tree.item(node, tags=("file", "matched"))
                 hits.append(node)
@@ -2550,27 +3729,26 @@ class App:
                 return code
         return "auto"
 
-    def start_scan(self) -> None:
+    def start_scan(self, resume: dict | None = None) -> None:
         if self.worker and self.worker.is_alive():
             return
+
+        if resume is not None:
+            # 继续上次扫描：先把存档参数回填到界面控件，再按控件建参数——
+            # 否则界面上显示的选项会和实际扫描口径不一致，用户会被误导。
+            # （校验放在回填之后：续扫的文件夹来自存档，不是当前输入框）
+            self._apply_resume_args(resume.get("args") or {})
+
         folder = self.folder_var.get().strip().strip('"')
         if not folder or not os.path.isdir(folder):
-            messagebox.showwarning(APP_TITLE, "请先选择一个存在的文件夹。")
+            if resume is not None:
+                messagebox.showwarning(APP_TITLE, "存档指向的文件夹已不存在，无法继续扫描。")
+                self._discard_checkpoint()
+            else:
+                messagebox.showwarning(APP_TITLE, "请先选择一个存在的文件夹。")
             return
 
-        self.result = None
-        self.group_meta.clear()
-        self.tree.delete(*self.tree.get_children())
-        self.filter_var.set("")
-        self.stop_event.clear()
-        self.btn_start.configure(state="disabled")
-        self.btn_stop.configure(state="normal")
-        self.progress.config(mode="indeterminate")
-        self.progress.start(25)
-        self.pct_var.set("")
-        self.status_var.set("正在扫描…")
-
-        args = dict(
+        opts = dict(
             root=folder,
             include_sub=self.sub_var.get(),
             min_size=self._min_size_bytes(),
@@ -2588,11 +3766,40 @@ class App:
             video_contain=self.dense_var.get(),
             video_dense_interval=float(self._num(self.dense_interval_var, 2.0, 1, 10, cast=float)),
             video_decode_mode=self._decode_code(),
-            status=lambda msg: self.queue.put(("status", msg)),
-            # 功能一出结果就推一份快照：先显示三同分组，不等后面的抽帧比对
-            partial=lambda snap: self.queue.put(("partial", snap)),
-            stop=self.stop_event,
         )
+
+        note = ""
+        if resume is not None:
+            if opts != (resume.get("args") or {}):
+                # 选项与存档不一致：分组是在旧选项下算的，不能沿用（缓存仍有效）
+                resume = None
+                note = "（选项已与存档不同，按当前选项重扫）"
+            else:
+                self._hide_resume_bar()
+
+        self.result = None
+        self.filter_var.set("")
+        self.render()          # 清空树 + 各登记表 + 摘要条，一次做完
+        # clear() 只清停止位；暂停位必须一起复位——「暂停中点停止」后闸门
+        # 停留在暂停态，下次扫描会在第一个检查点被永久闸住（且按钮文字
+        # 已被 finish_controls 重置成「暂停」，状态不一致）
+        self.gate.clear()
+        self.gate.resume()
+        self.btn_start.configure(state="disabled")
+        self.btn_stop.configure(state="normal")
+        self.btn_pause.configure(state="normal", text="暂停")
+        self.progress.config(mode="indeterminate")
+        self.progress.start(25)
+        self.pct_var.set("")
+        self.status_var.set("正在扫描…" + note)
+
+        args = dict(opts,
+                    status=lambda msg: self.queue.put(("status", msg)),
+                    # 功能一出结果就推一份快照：先显示三同分组，不等后面的抽帧比对
+                    partial=lambda snap: self.queue.put(("partial", snap)),
+                    stop=self.gate)
+        if resume is not None:
+            args["resume"] = resume
 
         def job() -> None:
             try:
@@ -2606,9 +3813,96 @@ class App:
         self.worker.start()
 
     def stop_scan(self) -> None:
-        self.stop_event.set()
+        self.gate.set()
         self.btn_stop.configure(state="disabled")   # 防止重复点击
+        self.btn_pause.configure(state="disabled")
         self.status_var.set("正在停止…（当前这一步收尾，通常一两秒内）")
+
+    def toggle_pause(self) -> None:
+        """暂停/继续共用同一个按钮：暂停只是把扫描线程闸在检查点上
+        （见 ScanGate.wait_if_paused），不取消任何任务，恢复后原样继续。"""
+        if self.gate.paused:
+            self.gate.resume()
+            self.btn_pause.configure(text="暂停")
+            if self.worker and self.worker.is_alive():
+                self.progress.start(25)
+            self.status_var.set("正在扫描…")
+        else:
+            self.gate.pause()
+            self.btn_pause.configure(text="继续")
+            self.progress.stop()      # 停跑马灯；保持 indeterminate，恢复时再 start
+            self.status_var.set("已暂停（点击「继续」恢复扫描）")
+
+    # ---------------- 断点续扫 ----------------
+    def _apply_resume_args(self, a: dict) -> None:
+        """把存档参数回填到界面控件。不回填的话，界面上显示的选项会和实际
+        扫描口径不一致（比如阈值变了却显示旧值），用户会被误导。"""
+        self.folder_var.set(a.get("root", ""))
+        self.sub_var.set(bool(a.get("include_sub", True)))
+        # min_size 存的是字节；min_kb_var 收 KB（支持小数，_min_size_bytes 会乘 1024）
+        self.min_kb_var.set(f"{a.get('min_size', 0) / 1024:g}")
+        self.ignore_ext_var.set(bool(a.get("ignore_ext", False)))
+        self.dup_var.set(bool(a.get("need_content", True)))
+        self.name_var.set(bool(a.get("need_name", True)))
+        self.meta_var.set(bool(a.get("need_meta", False)))
+        self.meta_fuzzy_var.set(bool(a.get("need_meta_fuzzy", False)))
+        self.similar_var.set(bool(a.get("need_similar", False)))
+        self.frames_var.set(str(a.get("video_frames", DEFAULT_FRAMES)))
+        self.dist_var.set(str(int(a.get("video_threshold", DEFAULT_DIST))))
+        self.dtol_var.set(str(int(a.get("video_duration_tol",
+                                        DEFAULT_DURATION_TOL) * 100)))
+        self.vmin_var.set(str(int(a.get("video_min_seconds", DEFAULT_MIN_SECONDS))))
+        self.dense_var.set(bool(a.get("video_contain", False)))
+        self.dense_interval_var.set(f"{a.get('video_dense_interval', 2.0):g}")
+        code = a.get("video_decode_mode", "auto")
+        for text, c in DECODE_MODES:
+            if c == code:
+                self.decode_var.set(text)
+                break
+
+    def _offer_resume(self) -> None:
+        """启动时检测未完成的扫描存档，显示「继续/丢弃」横幅。"""
+        ckpt = load_checkpoint()
+        if not ckpt or not ckpt.get("phases_done"):
+            return
+        root = (ckpt.get("args") or {}).get("root", "")
+        if not root or not os.path.isdir(root):
+            clear_checkpoint()      # 存档指向的文件夹没了，留着只会误导
+            return
+        self._resume_ckpt = ckpt
+        names = {"meta": "功能一", "content": "内容查重",
+                 "name": "同名分组", "similar": "功能二"}
+        phases = "、".join(names.get(p, p) for p in ckpt["phases_done"] if p in names)
+        self.resume_label.configure(
+            text=f"发现未完成的扫描：{root}（已完成：{phases}，"
+                 f"保存于 {ckpt.get('saved_at', '未知时间')}）")
+        self.resume_bar.pack(fill="x", padx=8, pady=(0, 6), before=self.opts_frame)
+
+    def _hide_resume_bar(self) -> None:
+        self._resume_ckpt = None
+        self.resume_bar.pack_forget()
+
+    def _resume_scan(self) -> None:
+        ckpt = getattr(self, "_resume_ckpt", None)
+        if ckpt:
+            self.start_scan(resume=ckpt)
+
+    def _discard_checkpoint(self) -> None:
+        clear_checkpoint()
+        self._resume_ckpt = None
+        self.resume_bar.pack_forget()
+        self.status_var.set("已丢弃扫描存档")
+
+    def _on_close(self) -> None:
+        """扫描中关窗：先走停止收尾（缓存/检查点落盘）再退，不裸退——
+        裸退会让本轮已算出的指纹/哈希/分组白干。"""
+        if self.worker and self.worker.is_alive():
+            self.stop_scan()
+            self._closing = True
+            self._close_deadline = time.time() + 20
+            self.status_var.set("正在收尾并退出…")
+        else:
+            self.root.destroy()
 
     def _poll_queue(self) -> None:
         try:
@@ -2617,7 +3911,7 @@ class App:
                 try:
                     if kind == "status":
                         # 已请求停止：不再刷新进度数字，否则看起来像“没停下来还在继续”
-                        if self.stop_event.is_set():
+                        if self.gate.is_set():
                             continue
                         self.status_var.set(payload)
                         self._track_progress(payload)
@@ -2629,16 +3923,35 @@ class App:
                                             + "；功能二仍在进行…")
                     elif kind == "result":
                         self.on_result(payload)
+                        if getattr(self, "_closing", False):
+                            self.root.destroy()   # 收尾完成：缓存/检查点已落盘，退出
                     elif kind == "error":
                         self.finish_controls()
                         messagebox.showerror(APP_TITLE, f"扫描出错：\n{payload}")
+                        if getattr(self, "_closing", False):
+                            self.root.destroy()
                 except Exception as exc:      # 单个消息出错不能拖垮轮询
                     self.finish_controls()
                     self.status_var.set(f"处理结果时出错：{type(exc).__name__}: {exc}")
         except queue.Empty:
             pass
         finally:                              # 无论如何都要继续轮询
-            self.root.after(100, self._poll_queue)
+            if (getattr(self, "_closing", False)
+                    and time.time() > getattr(self, "_close_deadline", 0.0)):
+                self.root.destroy()           # 收尾超时：不无限等，直接退
+            else:
+                try:
+                    alive = self.root.winfo_exists()
+                except tk.TclError:           # 刚被 destroy（关窗收尾路径）
+                    alive = False
+                if alive:
+                    try:
+                        self.root.after(100, self._poll_queue)
+                    except tk.TclError:
+                        # 解释器刚被销毁（关窗收尾路径）：winfo_exists 与
+                        # after 之间不会被打断，但 destroy 从回调内部发起时
+                        # 窗口路径已失效——安静退出轮询，不刷错误噪音
+                        pass
 
     def finish_controls(self) -> None:
         self.progress.stop()
@@ -2647,6 +3960,11 @@ class App:
         self.pct_var.set("")
         self.btn_start.configure(state="normal")
         self.btn_stop.configure(state="disabled")
+        self.btn_pause.configure(state="disabled", text="暂停")
+        # 不变式：没有扫描在跑时，闸门不处于暂停态。stop_while_paused 之后
+        # _paused 仍是置位的，不在这里清掉，「暂停中点停止 → 再开一次扫描」
+        # 会被自己的闸门闸死（start_scan 里也有一道，双保险）
+        self.gate.resume()
 
     def on_result(self, res: ScanResult) -> None:
         self.result = res
@@ -2712,11 +4030,17 @@ class App:
                                              min(f[0] for f in g)))
 
     def render(self) -> None:
+        self._hide_tip()
         self.tree.delete(*self.tree.get_children())
         self.group_meta.clear()
         self._lazy_nodes.clear()
+        self._full_path.clear()
+        self._group_safe.clear()
+        self._note.clear()
+        self._zebra = 0
         res = self.result
         if res is None:
+            self._update_summary()
             return
         desc = self.sort_var.get().startswith("大小降序")
         sgn = -1 if desc else 1
@@ -2729,44 +4053,42 @@ class App:
         if res.meta_groups:
             secs = sum(len(g["paths"]) for g in res.meta_groups)
             n_apx = sum(1 for g in res.meta_groups if g.get("approx"))
-            sec = self.tree.insert(
-                "", "end", text=f"■ 功能一 · 名字+大小+时长 三同（{len(res.meta_groups)} 组，"
-                                f"{secs} 个文件"
-                                + (f"，其中名字近似 {n_apx} 组" if n_apx else "") + "）",
-                values=("", "", "", ""), open=show_all, tags=("section",),
-            )
+            total = sum(g["size"] * len(g["paths"]) for g in res.meta_groups)
+            sec = self._add_section(
+                show_all, "功能一 · 名字+大小+时长 三同", len(res.meta_groups), secs, total,
+                "；".join(x for x in (f"名字近似 {n_apx} 组" if n_apx else "",
+                                      "≤50MB 自动校验内容") if x))
             groups = sorted(res.meta_groups, key=lambda g: (sgn * g["size"], g["paths"][0]))
             for i, group in enumerate(groups, 1):
                 self._insert_meta_group(sec, i, group, lazy=lazy)
 
         if res.content_groups:
             total = sum(sz for g in res.content_groups for _, sz, _ in g)
-            sec = self.tree.insert(
-                "", "end", text=f"■ 内容相同的重复文件（{len(res.content_groups)} 组，"
-                                f"合计 {human_size(total)}）",
-                values=("", "", "", ""), open=show_all, tags=("section",),
-            )
+            files = sum(len(g) for g in res.content_groups)
+            sec = self._add_section(
+                show_all, "内容完全相同的重复文件", len(res.content_groups), files, total,
+                "BLAKE2b 逐字节校验，每组留一份即可")
             for i, group in enumerate(self._sorted_groups(res.content_groups), 1):
                 self._insert_group(sec, "内容重复", i, group, desc, lazy=lazy)
 
         if res.name_groups:
-            sec = self.tree.insert(
-                "", "end", text=f"■ 文件名相同的文件（{len(res.name_groups)} 组）",
-                values=("", "", "", ""), open=show_all, tags=("section",),
-            )
+            files = sum(len(g) for g in res.name_groups)
+            total = sum(sz for g in res.name_groups for _, sz, _ in g)
+            sec = self._add_section(
+                show_all, "文件名相同的文件", len(res.name_groups), files, total,
+                "同名文件分散在不同子目录，内容不一定相同")
             for i, group in enumerate(self._sorted_groups(res.name_groups), 1):
                 self._insert_group(sec, "同名", i, group, desc, check_identical=True, lazy=lazy)
 
         if res.video_groups:
             videos = sum(len(g["items"]) for g in res.video_groups)
+            total = sum(r["size"] for g in res.video_groups for r in g["items"])
             n_cont = sum(1 for g in res.video_groups if g.get("kind") == "contains")
-            head = "功能二 · 视频内容对比" if n_cont else "功能二 · 相同视频/版本"
-            extra = f"，其中合集包含 {n_cont} 组" if n_cont else ""
-            sec = self.tree.insert(
-                "", "end", text=f"■ {head}（{len(res.video_groups)} 组，共 {videos} 个文件"
-                                f"{extra}；感知比对，非逐字节相同）",
-                values=("", "", "", ""), open=show_all, tags=("section",),
-            )
+            head = "功能二 · 视频内容对比" if n_cont else "功能二 · 相同视频 / 不同版本"
+            sec = self._add_section(
+                show_all, head, len(res.video_groups), videos, total,
+                "；".join(x for x in (f"其中合集包含 {n_cont} 组" if n_cont else "",
+                                      "感知哈希比对，非逐字节相同") if x))
             groups = sorted(res.video_groups, key=lambda g: max(r["size"] for r in g["items"]),
                             reverse=desc)
             for i, group in enumerate(groups, 1):
@@ -2779,8 +4101,37 @@ class App:
         else:
             self.lazy_note = ""
         self._snapshot_tree()
+        self._update_summary()
         if self.filter_var.get().strip():
             self.apply_filter()
+
+    def _add_section(self, show_all, title, groups, files, total, note) -> str:
+        """分区行也落进列网格：组数进「结论」列、体积进大小/字节数列、
+        说明进路径列 —— 分区标题不再是一句会被裁切的长文本。"""
+        return self.tree.insert(
+            "", "end", text=title,
+            values=row_values(verdict=f"{groups} 组", size=human_size(total),
+                              bytes_=f"{total:,}", meta=f"{files} 个文件", path=note),
+            open=show_all, tags=("section",))
+
+    def _add_file(self, parent, name, *, verdict, size, meta, path, kind, index) -> str:
+        """文件行统一入口：斑马纹按全表序号取模（组内取模会跨组错乱成视觉噪声），
+        路径只在这里省略一次，完整路径另存 _full_path 供过滤/排序/提示/复制使用。"""
+        n = self._zebra
+        self._zebra += 1
+        child = self.tree.insert(
+            parent, "end", text=name,
+            values=row_values(verdict=verdict, size=human_size(size), bytes_=f"{size:,}",
+                              meta=meta, path=self._path_cell(path)),
+            tags=("file" if n % 2 == 0 else "file_alt",),
+        )
+        self.group_meta[child] = (kind, index, path)
+        self._full_path[child] = path
+        return child
+
+    def _keeper(self, sized: list) -> str:
+        """一组里「该保留的那一个」= 体积最大者，并列时取路径序第一（可复现）。"""
+        return sorted(sized, key=lambda ps: (-ps[1], ps[0]))[0][0]
 
     def _hardlink_paths(self, group) -> set:
         """组内「互为硬链接」的路径：同一份数据的多个名字，删一个不释放空间。"""
@@ -2795,34 +4146,50 @@ class App:
         sign = -1 if desc else 1      # 二级键用路径，保证等大文件的顺序可复现
         items = sorted(group, key=lambda f: (sign * f[1], f[0]))
         total = sum(sz for _, sz, _ in items)
-        note = ""
-        if check_identical:
+        # 结论进「结论」列、长解释进路径列（组行的路径本来就是空的）：
+        # 原来这些拼在组标题里，60 多个字符塞进 #0 列，尾部（恰恰是最关键的结论）必被裁掉。
+        if kind == "内容重复":
+            verdict, vtag, note = V_IDENTICAL, "v_ok", "逐字节校验通过，每组留一份即可"
+        elif check_identical:
             sizes = {sz for _, sz, _ in items}
             hashes = {self.result.hash_map.get(p) for p, _, _ in items} if self.result else set()
             if len(sizes) == 1 and None not in hashes and len(hashes) == 1:
-                note = "　·　内容也完全相同"
+                verdict, vtag, note = V_ALSO_SAME, "v_ok", "同名同大小，内容也逐字节相同"
             elif len(sizes) == 1 and any(sz > NAME_HASH_LIMIT for _, sz, _ in items):
                 # 只查同名的模式下也走这里：如实说明「没查」，不要让人以为内容不同
-                note = f"　·　超过 {human_size(NAME_HASH_LIMIT)}，未校验内容"
-        title = (f"第 {index} 组 · {len(items)} 个文件 · 合计 {human_size(total)}"
-                 f"（{'大的在前' if desc else '小的在前'}）{note}")
+                verdict, vtag = V_UNCHECKED, "v_warn"
+                note = (f"有文件超过 {human_size(NAME_HASH_LIMIT)}，没做全文比对 —— "
+                        "这里只说了同名同大小，没说内容相同")
+            else:
+                verdict, vtag = V_DIFFERENT, "v_info"
+                note = "同名但字节数或内容不同，留哪个得自己看"
+        else:
+            verdict, vtag, note = "", "v_plain", ""
         node = self.tree.insert(
-            parent, "end", text=title,
-            values=(human_size(total), f"{total:,}", "", ""),
-            open=not lazy, tags=("group",),
+            parent, "end", text=f"第 {index} 组 · {len(items)} 个文件 · 合计",
+            values=row_values(verdict=verdict, size=human_size(total), bytes_=f"{total:,}",
+                              meta="大的在前" if desc else "小的在前", path=note),
+            open=not lazy, tags=(vtag,),
         )
         self.group_meta[node] = (kind, index)
         hardlinks = self._hardlink_paths(items)
+        safe = vtag == "v_ok"
+        keep = self._keeper([(p, sz) for p, sz, _ in items]) if safe else None
+        by_size = sorted(((sz, p) for p, sz, _ in items), key=lambda x: (-x[0], x[1]))
+        # 「建议保留」只在最大者严格大于次大者时才标：等大时标谁都是路径序说了算，会误导
+        strict_biggest = keep is not None and (len(by_size) < 2 or by_size[0][0] > by_size[1][0])
+        self._group_safe[node] = ([p for p, _s, _n in items if p != keep] if safe else [])
 
         def fill():
-            for n, (path, size, name) in enumerate(items):
-                child = self.tree.insert(
-                    node, "end", text=name,
-                    values=(human_size(size), f"{size:,}",
-                            "硬链接，未额外占用空间" if path in hardlinks else "", path),
-                    tags=("file" if n % 2 == 0 else "file_alt",),
-                )
-                self.group_meta[child] = (kind, index, path)
+            for path, size, name in items:
+                if path in hardlinks:
+                    mark, extra = V_HARDLINK, "未额外占用空间"
+                elif path == keep:
+                    mark, extra = (V_KEEP if strict_biggest else ""), ""
+                else:
+                    mark, extra = (V_SAFE if safe else ""), ""
+                self._add_file(node, name, verdict=mark, size=size, meta=extra,
+                               path=path, kind=kind, index=index)
 
         if lazy:
             self._lazy_nodes[node] = fill      # 等用户展开这一组时再插
@@ -2830,36 +4197,38 @@ class App:
             fill()
 
     def _insert_meta_group(self, parent, index, group, lazy=False):
-        """功能一分组：同名 + 同大小 + 同时长；组标题带内容校验结论。"""
+        """功能一分组：同名 + 同大小 + 同时长；结论与解释拆进各自的列。"""
         paths = group["paths"]
         size, dur = group["size"], group["dur"]
-        verdict = {"identical": "逐字节相同，可放心只留一个",
-                   "different": "内容不同（重编码/不同版本）→ 用功能二判断是否同一内容",
-                   "unchecked": f"超过 {human_size(NAME_HASH_LIMIT)}，未校验内容"}
+        verdict = {"identical": (V_IDENTICAL, "v_ok", "校验通过，可放心只留一个"),
+                   "different": (V_DIFFERENT, "v_info",
+                                 "重编码 / 不同版本，需人工取舍"),
+                   "unchecked": (V_UNCHECKED, "v_warn",
+                                 f"超过 {human_size(NAME_HASH_LIMIT)}，没做全文比对")}[group["verified"]]
         apx = group.get("approx")
-        title = (f"第 {index} 组 · {len(paths)} 个文件 · 各 {human_size(size)} · "
-                 f"时长 {mmss(dur)}"
-                 + (f"　·　名字近似（前缀「{apx}」）" if apx else "")
-                 + f"　·　{verdict.get(group['verified'], '')}")
         node = self.tree.insert(
-            parent, "end", text=title,
-            values=(human_size(size), f"{size:,}", f"时长 {mmss(dur)}", ""),
-            open=not lazy, tags=("group",),
+            parent, "end",
+            text=f"第 {index} 组 · {len(paths)} 个文件 · 各 {human_size(size)}",
+            values=row_values(verdict=verdict[0], size=human_size(size), bytes_=f"{size:,}",
+                              meta=f"时长 {mmss(dur)}",
+                              path=(f"名字近似（前缀「{apx}」）；" if apx else "")
+                                   + verdict[2]),
+            open=not lazy, tags=(verdict[1],),
         )
         self.group_meta[node] = ("三同", index)
+        safe = verdict[1] == "v_ok"
+        keep = self._keeper([(p, size) for p in paths]) if safe else None
+        self._group_safe[node] = ([p for p in paths if p != keep] if safe else [])
 
         def fill():
-            for n, path in enumerate(paths):
+            for path in paths:
                 meta = self.result.meta_map.get(path) if self.result else None
                 info = f"{meta['w']}×{meta['h']}" if meta and meta.get("w") else ""
                 if meta and meta.get("dur"):
                     info += f"　{mmss(meta['dur'])}"
-                child = self.tree.insert(
-                    node, "end", text=os.path.basename(path),
-                    values=(human_size(size), f"{size:,}", info, path),
-                    tags=("file" if n % 2 == 0 else "file_alt",),
-                )
-                self.group_meta[child] = ("三同", index, path)
+                self._add_file(node, os.path.basename(path),
+                               verdict=V_SAFE if (safe and path != keep) else "",
+                               size=size, meta=info, path=path, kind="三同", index=index)
 
         if lazy:
             self._lazy_nodes[node] = fill
@@ -2877,16 +4246,27 @@ class App:
         contains = group.get("contains", {})
 
         kind_label = "合集包含" if kind == "contains" else "同内容"
-        title = f"第 {index} 组 · {len(items)} 个视频 · [{kind_label}] · 时长约 {mmss(group['dur'])}"
-        if group.get("avg_sim") is not None:
-            title += f" · 平均相似度 {group['avg_sim']:.1f}%"
+        # 结论必须跟「同内容」这个判断一致：功能二的组就是感知上的同一份内容，
+        # 只是分辨率/码率/名字不同。写「内容不同」会和左边的「同内容」自相矛盾。
+        verdict = V_CONTAIN if kind == "contains" else V_PERCEPTUAL
+        note = ("长合集里收录了这些片段，位置见各行「结论」列；感知比对，不是逐字节相同"
+                if kind == "contains" else
+                "感知哈希判定为同一内容，只是分辨率 / 码率 / 名字不同，不是逐字节相同；"
+                "留哪个取决于你要哪个版本")
+        total = sum(r["size"] for r in items)
         node = self.tree.insert(
-            parent, "end", text=title,
-            values=(human_size(sum(r["size"] for r in items)),
-                    f"{sum(r['size'] for r in items):,}", "", ""),
-            open=not lazy, tags=("group",),
+            parent, "end", text=f"第 {index} 组 · {len(items)} 个视频 · {kind_label}",
+            values=row_values(verdict=verdict, size=human_size(total),
+                              bytes_=f"{total:,}",
+                              meta=f"时长约 {mmss(group['dur'])}"
+                                   + (f" · 平均相似度 {group['avg_sim']:.1f}%"
+                                      if group.get("avg_sim") is not None else ""),
+                              path=note),
+            open=not lazy, tags=("v_info",),
         )
         self.group_meta[node] = ("相似视频", index)
+        # 功能二的组一律不进「一键选中」：同内容 ≠ 可随便删
+        self._group_safe[node] = []
 
         # 反查：某个文件被哪个合集包含、在什么位置
         def location_of(path):
@@ -2897,30 +4277,31 @@ class App:
                         if r["path"] == pl:
                             host = r["name"]
                             break
-                    return f"⊂ 在「{host or pl}」第 {mmss(hit['start'])} 处" if host else None
-            return None
+                    return (f"⊂ 第 {mmss(hit['start'])} 处",
+                            f"被「{host or pl}」收录，起于 {mmss(hit['start'])}") if host else (None, None)
+            return None, None
 
         def fill():
-            for n, row in enumerate(items):
-                sim = f"相似度 {row['sim']:.1f}%" if row["sim"] is not None else "相似度 —"
+            for row in items:
+                sim = f"{row['sim']:.1f}%" if row["sim"] is not None else "—"
                 relation = row.get("relation", "same")
-                mark = ""
+                loc, loc_note = location_of(row["path"])
                 if relation == "container":
-                    mark = "【合集】"
+                    mark = V_CONTAINER
+                elif loc:
+                    mark = loc
                 elif relation == "contained":
-                    mark = "【片段】"
+                    mark = V_PART
                 elif row is biggest:
-                    mark = "（体积最大，建议保留）"
-                loc = location_of(row["path"])
-                info = f"{row['w']}×{row['h']}　{mmss(row['dur'])}　{sim}{mark}"
-                if loc:
-                    info += f"　{loc}"
-                child = self.tree.insert(
-                    node, "end", text=row["name"],
-                    values=(human_size(row["size"]), f"{row['size']:,}", info, row["path"]),
-                    tags=("file" if n % 2 == 0 else "file_alt",),
-                )
-                self.group_meta[child] = ("相似视频", index, row["path"])
+                    mark = V_KEEP
+                else:
+                    mark = ""
+                node_id = self._add_file(
+                    node, row["name"], verdict=mark, size=row["size"],
+                    meta=f"{row['w']}×{row['h']}　{mmss(row['dur'])}　{sim}",
+                    path=row["path"], kind="相似视频", index=index)
+                if loc_note:
+                    self._note[node_id] = loc_note
 
         if lazy:
             self._lazy_nodes[node] = fill      # 等用户展开这一组时再插
@@ -3059,26 +4440,41 @@ class App:
         self.status_var.set("结果已复制到剪贴板")
 
     def clear_cache(self) -> None:
-        """删掉视频指纹缓存。只影响下次扫描的速度，不影响任何判定结果。"""
-        path = video_cache_path()
-        if not os.path.exists(path):
-            messagebox.showinfo(APP_TITLE, "还没有生成指纹缓存。")
+        """删掉全部「只影响速度」的缓存：视频指纹 + 内容哈希。
+
+        扫描存档（断点续扫的 scan_checkpoint.json）**不是**缓存，不在这里动——
+        它是「未完成扫描」的状态，该走横幅上的「丢弃」，语义不同。
+        """
+        paths = [(video_cache_path(), "视频指纹"), (content_cache_path(), "内容哈希")]
+        existing: list = []
+        total = 0
+        for path, _name in paths:
+            if os.path.exists(path):
+                try:
+                    total += os.path.getsize(path)
+                except OSError:
+                    pass
+                existing.append(path)
+        if not existing:
+            messagebox.showinfo(APP_TITLE, "还没有生成缓存。")
             return
-        try:
-            size = os.path.getsize(path)
-        except OSError:
-            size = 0
         if not messagebox.askyesno(
                 APP_TITLE,
-                f"删除视频指纹缓存（{human_size(size)}）？\n\n"
-                "缓存只用来避免重复抽帧，删掉不影响任何判定结果，只是下次扫描要重新解码。"):
+                f"删除缓存（视频指纹 + 内容哈希，共 {human_size(total)}）？\n\n"
+                "缓存只用来避免重复抽帧和重复算哈希，删掉不影响任何判定结果，"
+                "只是下次扫描要重新解码、重新校验。"):
             return
-        try:
-            os.remove(path)
-        except OSError as exc:
-            messagebox.showerror(APP_TITLE, f"清空缓存失败：{exc}")
+        failed = []
+        for path in existing:
+            try:
+                os.remove(path)
+            except OSError as exc:
+                failed.append(f"{os.path.basename(path)}: {exc}")
+        if failed:
+            messagebox.showerror(APP_TITLE, "部分缓存清空失败：\n" + "\n".join(failed))
             return
-        self.status_var.set(f"已清空指纹缓存（释放 {human_size(size)}），下次扫描会重新抽帧")
+        self.status_var.set(f"已清空缓存（释放 {human_size(total)}），"
+                            "下次扫描会重新抽帧、重新校验内容")
 
     # ---------------- 报告 ----------------
     def report_rows(self):

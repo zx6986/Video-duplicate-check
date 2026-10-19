@@ -25,6 +25,11 @@ env/
 # ---------------------------------------------------------------
 similar_video_cache.json
 similar_video_cache.json.tmp
+content_hash_cache.json
+content_hash_cache.json.tmp
+scan_checkpoint.json
+scan_checkpoint.json.tmp
+ui_prefs.json
 *.log
 launch_log.txt
 __*.tmp__
@@ -32,5 +37,5 @@ __*.tmp__
 .workbuddy/
 __pycache__/
 
-# ACL Õï¶Ï±¨¸æµÄ´æ·ÅÄ¿Â¼£¨ÇåÀíÊ±Éú³É£¬·ÇÏîÄ¿ÎÄ¼þ£©
+# ACL ï¿½ï¿½Ï±ï¿½ï¿½ï¿½Ä´ï¿½ï¿½Ä¿Â¼ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½Ê±ï¿½ï¿½ï¿½É£ï¿½ï¿½ï¿½ï¿½ï¿½Ä¿ï¿½Ä¼ï¿½ï¿½ï¿½
 .acl-recovery/
