@@ -29,13 +29,19 @@ content_hash_cache.json
 content_hash_cache.json.tmp
 scan_checkpoint.json
 scan_checkpoint.json.tmp
+last_scan_result.json
+last_scan_result.json.tmp
 ui_prefs.json
 *.log
 launch_log.txt
 __*.tmp__
-.testtmp/
+.testtmp*/
 .workbuddy/
-__pycache__/
 
-# ACL ��ϱ���Ĵ��Ŀ¼������ʱ���ɣ�����Ŀ�ļ���
+# ACL 修复工具留下的临时报告目录，非项目文件
 .acl-recovery/
+
+# ---------------------------------------------------------------
+# 开发存档：一次性诊断脚本与其中间产物，本地留存备查，不入库
+# ---------------------------------------------------------------
+开发存档/

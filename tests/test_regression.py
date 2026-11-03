@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import os
+import json
 import subprocess
 import sys
 import tempfile
@@ -26,6 +27,13 @@ ROOT = os.path.dirname(HERE)                 # 工具目录（duplicate_finder.p
 sys.path.insert(0, ROOT)
 
 import duplicate_finder as m  # noqa: E402
+
+# 进程内反复创建/销毁 Tk 解释器是出了名的脆：本文件的 GUI 测试不起扫描
+# 线程，但同一进程里 test_pause_resume 的 GUI 测试会起——它的 worker 线程
+# GC 到本文件已销毁解释器的 Python 对象时，__del__ 在非主线程调进 Tcl，
+# 直接 Tcl_AsyncDelete 杀掉解释器（表现为跑到某两个测试之间 exit 3）。
+# 测试期间钉住不回收，进程退出时再在主线程统一收尸。
+_TK_KEEP: list = []
 
 FIX_DENSE = os.path.join(ROOT, "示例-合集包含（可删除）")
 FIX_SIM = os.path.join(ROOT, "示例-相似视频（可删除）")
@@ -331,9 +339,12 @@ def scan_files(folder: str) -> list:
 
 
 def all_node_texts(tree, item="") -> list:
+    """树里出现过的所有文字：标题列 + 各数据列。
+    v0.3.0 起结论/说明不再挤在标题列里，只扫 #0 会漏掉「未校验内容」这类诚实标注。"""
     out = []
     for child in tree.get_children(item):
         out.append(tree.item(child, "text"))
+        out.extend(str(v) for v in tree.item(child, "values"))
         out.extend(all_node_texts(tree, child))
     return out
 
@@ -365,7 +376,7 @@ class CacheKeyTest(unittest.TestCase):
             rm_rf(d)
 
     def test_cache_version_bumped(self):
-        self.assertEqual(m.CACHE_VERSION, 5)
+        self.assertEqual(m.CACHE_VERSION, 6)
 
 
 # ==========================================================================
@@ -419,12 +430,13 @@ class NameHashLimitTest(unittest.TestCase):
             root.withdraw()
             try:
                 app = m.App(root)
+                _TK_KEEP.append((root, app))     # 钉住，防跨测试 GC 崩溃
                 app.result = res
                 app.render()
                 self.assertTrue(any("未校验内容" in t for t in all_node_texts(app.tree)),
                                 "超大同名组必须如实标注「未校验内容」")
             finally:
-                root.destroy()
+                pass        # 见 UiHintTest.tearDown：钉住就不销毁
         finally:
             m.NAME_HASH_LIMIT = old
             rm_rf(d)
@@ -500,9 +512,14 @@ class UiHintTest(unittest.TestCase):
             self.skipTest(f"没有可用的显示环境：{exc}")
         self.root.withdraw()
         self.app = m.App(self.root)
+        _TK_KEEP.append((self.root, self.app))   # 钉住，防跨测试 GC 崩溃
 
     def tearDown(self):
-        self.root.destroy()
+        # 故意不 destroy：钉住的就是活解释器，销毁后 pending 的 after 回调会在
+        # 晚点触发「invalid command name」，worker 线程再碰这个已销毁解释器的
+        # tk 对象就是 Tcl_AsyncDelete 杀进程（无汇总、后续测试全不执行）。
+        # 测试进程本来就短命，泄漏几个解释器比偶发崩溃便宜得多。
+        pass
 
     def test_lazy_hint_survives_summary(self):
         res = m.ScanResult()
@@ -532,7 +549,7 @@ class UiHintTest(unittest.TestCase):
         for sec in self.app.tree.get_children():
             for grp in self.app.tree.get_children(sec):
                 for f in self.app.tree.get_children(grp):
-                    infos.append(self.app.tree.item(f, "values")[2])
+                    infos.append(self.app.tree.item(f, "values")[m.COL_IDX["verdict"]])
         self.assertTrue(all("硬链接" in i for i in infos), f"硬链接未标注: {infos}")
 
     def test_meta_group_renders_and_prunes(self):
@@ -576,9 +593,10 @@ class UiFeatureTest(unittest.TestCase):
             self.skipTest(f"没有可用的显示环境：{exc}")
         self.root.withdraw()
         self.app = m.App(self.root)
+        _TK_KEEP.append((self.root, self.app))   # 钉住，防跨测试 GC 崩溃
 
     def tearDown(self):
-        self.root.destroy()
+        pass        # 见 UiHintTest.tearDown：钉住就不销毁，销毁=给崩溃留口子
 
     def _one_content_group(self, sizes):
         """造一个内容重复组，成员大小 = sizes，返回 (路径列表)。"""
@@ -606,14 +624,15 @@ class UiFeatureTest(unittest.TestCase):
     def test_sort_by_column_orders_leaves_numerically(self):
         """点「字节数」表头：文件行按数值（非字典序）重排，再点切换升降序。"""
         # 2、10、9 字节：字典序会是 "10"<"2"<"9"，数值序应是 2、9、10
+        col = m.COL_IDX["bytes"]
         self._one_content_group([2, 10, 9])
         self.app.sort_by_column("bytes")            # 默认降序
         leaves = self._leaf_rows()
-        bytes_col = [int(self.app.tree.item(n, "values")[1].replace(",", "")) for n in leaves]
+        bytes_col = [int(self.app.tree.item(n, "values")[col].replace(",", "")) for n in leaves]
         self.assertEqual(bytes_col, [10, 9, 2], f"降序应为数值序: {bytes_col}")
         self.app.sort_by_column("bytes")            # 再点 → 升序
         leaves = self._leaf_rows()
-        bytes_col = [int(self.app.tree.item(n, "values")[1].replace(",", "")) for n in leaves]
+        bytes_col = [int(self.app.tree.item(n, "values")[col].replace(",", "")) for n in leaves]
         self.assertEqual(bytes_col, [2, 9, 10], f"升序应为数值序: {bytes_col}")
         self.assertIn("▲", self.app.tree.heading("bytes")["text"], "升序表头应有 ▲")
 
@@ -674,6 +693,272 @@ class UiFeatureTest(unittest.TestCase):
         self.assertEqual(str(self.app.progress["mode"]), "indeterminate")
         self.assertEqual(self.app.pct_var.get(), "", "解析不到时不应显示百分比")
 
+
+
+# ==========================================================================
+# 11b. 0.3.0 界面能力：结论列 / 中段省略 / 一键选中 / 摘要条 / 双主题
+# ==========================================================================
+class UiDesignSystemTest(unittest.TestCase):
+    """v0.3.0 表现层重做的能力点。全部走 App 真实代码路径，不碰扫描逻辑。"""
+
+    def setUp(self):
+        try:
+            self.root = tk.Tk()
+        except tk.TclError as exc:
+            self.skipTest(f"没有可用的显示环境：{exc}")
+        self.root.withdraw()
+        # 主题偏好是全局状态：测试里固定成亮色，且不真写 ui_prefs.json
+        real_save = m.save_ui_prefs
+        m.save_ui_prefs = lambda prefs: None
+        self.addCleanup(setattr, m, "save_ui_prefs", real_save)
+        self.app = m.App(self.root)
+        self.app.theme_mode = "light"
+        self.app._theme_now()
+        _TK_KEEP.append((self.root, self.app))   # 钉住，防跨测试 GC 崩溃
+
+    def tearDown(self):
+        pass        # 见 UiHintTest.tearDown：钉住就不销毁，销毁=给崩溃留口子
+
+    def _walk(self, node=""):
+        for c in self.app.tree.get_children(node):
+            yield c
+            yield from self._walk(c)
+
+    def _mixed_result(self):
+        """一个可安全删的内容组 + 一个不敢保证的相似视频组。"""
+        res = m.ScanResult()
+        res.scanned, res.seconds = 4, 0.5
+        a, b = r"D:\fake\素材库\旅行日记_1080p.mp4", r"D:\fake\素材库\旅行日记_副本.mp4"
+        res.content_groups = [[(a, 2048, "旅行日记_1080p.mp4"),
+                               (b, 1024, "旅行日记_副本.mp4")]]
+        res.video_groups = [{"items": [
+            {"path": a, "name": "旅行日记_1080p.mp4", "size": 2048, "w": 1920, "h": 1080,
+             "dur": 20.0, "sim": 99.0, "relation": "same"},
+            {"path": b, "name": "旅行日记_副本.mp4", "size": 1024, "w": 1280, "h": 720,
+             "dur": 20.0, "sim": 98.0, "relation": "same"}],
+            "dur": 20.0, "avg_sim": 98.5, "kind": "same"}]
+        self.app.result = res
+        self.app.render()
+        return res
+
+    def test_group_rows_carry_verdict_in_own_column(self):
+        """组标题不再是一句会被裁切的长文本：结论单独成列且每个组行都有。"""
+        self._mixed_result()
+        groups = [n for n in self._walk() if len(self.app.group_meta.get(n, ())) == 2]
+        self.assertEqual(len(groups), 2)
+        for g in groups:
+            vals = self.app.tree.item(g, "values")
+            self.assertTrue(vals[m.COL_IDX["verdict"]], "组行必须给出结论")
+            self.assertLessEqual(len(self.app.tree.item(g, "text")), 24,
+                                 "标题列只留短标题，长说明在路径列")
+        tags = [tuple(self.app.tree.item(g, "tags"))[0] for g in groups]
+        self.assertIn("v_ok", tags, "逐字节相同的组应走 ok 色")
+        self.assertIn("v_info", tags, "内容不同的组应走 info 色")
+
+    def test_middle_ellipsis_keeps_head_and_tail(self):
+        """中段省略必须两头都保住（尾部是文件名），且短串原样返回。"""
+        font = self.app.fnt["ui"]
+        path = r"D:\AI Data\dsh工作区\重复文件查找工具\示例-相似视频（可删除）\旅行日记_1080p.mp4"
+        self.assertEqual(m.middle_ellipsis(path, font, 4000), path, "放得下就不裁")
+        cut = m.middle_ellipsis(path, font, 160)
+        self.assertIn("…", cut)
+        self.assertTrue(path.startswith(cut.split("…")[0]))
+        self.assertTrue(path.endswith(cut.split("…")[-1]), f"尾部（文件名）必须保住: {cut}")
+        self.assertLessEqual(font.measure(cut), 160)
+        self.assertEqual(m.middle_ellipsis("", font, 100), "")
+
+    def test_filter_and_sort_still_see_the_full_path(self):
+        """显示被省略后，「结果内查找」与按路径排序都必须按原始完整路径来。"""
+        res = m.ScanResult()
+        core = "很长" * 24
+        # 三条路径的差异只在中间那一个字符，头尾完全一样 —— 省略之后它们看起来一模一样
+        deep = [rf"D:\fake\{core[:20]}{ch}{core[21:]}\keep.bin" for ch in ("b", "a", "c")]
+        res.content_groups = [list(zip(deep, [1024] * 3, ["keep.bin"] * 3))]
+        self.app.result = res
+        self.app.render()
+        for node, full in self.app._full_path.items():
+            shown = self.app.tree.item(node, "values")[m.COL_IDX["path"]]
+            self.assertIn("…", shown, "这么长的路径必然被裁")
+        self.app.filter_var.set("很长")              # 关键字只在中段，也就是被裁掉的那截
+        self.app.apply_filter()
+        hit = [n for n in self._walk()
+               if "matched" in tuple(self.app.tree.item(n, "tags"))]
+        self.assertEqual(len(hit), 3, f"省略不能把可检索性一起裁掉: {hit}")
+        self.app.sort_by_column("path")
+        order = [self.app._full_path[n] for n in self._walk()
+                 if len(self.app.group_meta.get(n, ())) == 3]
+        self.assertEqual(order, sorted(order, reverse=True), "首次点表头是降序")
+        self.app.sort_by_column("path")
+        order = [self.app._full_path[n] for n in self._walk()
+                 if len(self.app.group_meta.get(n, ())) == 3]
+        # 三条路径的差异全在被裁掉的中间段，省略后的串看起来一模一样：
+        # 排序要是按显示串排的，这里就分不出正确顺序了
+        self.assertEqual(order, sorted(order), "按路径排序要按完整路径，不是省略后的串")
+
+    def test_select_deletable_copies_skips_unsafe_groups(self):
+        """一键选中只对「逐字节相同」的组动手、每组保留体积最大的一份，
+        而且不能因为同一路径出现在别的（不敢保证的）组里就被顺带选中。"""
+        self._mixed_result()
+        self.app.select_deletable_copies()
+        picked = list(self.app.tree.selection())
+        self.assertEqual(len(picked), 1, "只有内容重复组可自动选中，且每组要留一个")
+        self.assertEqual(self.app.group_meta[picked[0]][2],
+                         r"D:\fake\素材库\旅行日记_副本.mp4",
+                         "被选中的必须是较小那份；最大者保留")
+        self.assertNotIn("相似视频", {self.app.group_meta[n][0] for n in picked},
+                         "功能二的组是「同内容不同版本」，不该自动动手")
+
+    def test_select_deletable_copies_counts_each_file_once(self):
+        """同一个副本常常同时出现在功能一组和内容重复组里：按路径去重，
+        不然一个文件算两个副本、摘要里的可释放体积直接翻倍。"""
+        res = m.ScanResult()
+        p1, p2 = r"D:\fake\旅行日记_1080p.mp4", r"D:\fake\旅行日记_副本.mp4"
+        res.meta_groups = [{"name": "旅行日记_1080p.mp4", "size": 1174149, "dur": 20.0,
+                            "paths": [p1, p2], "verified": "identical"}]
+        res.meta_map = {p1: {"dur": 20.0, "w": 1280, "h": 720},
+                        p2: {"dur": 20.0, "w": 1280, "h": 720}}
+        res.hash_map = {p1: "aa", p2: "aa"}
+        res.content_groups = [[(p1, 1174149, "旅行日记_1080p.mp4"),
+                               (p2, 1174149, "旅行日记_副本.mp4")]]
+        self.app.result = res
+        self.app.render()
+        self.app.select_deletable_copies()
+        picked = list(self.app.tree.selection())
+        self.assertEqual(len(picked), 1, f"p2 只该被选中一次：{picked}")
+        self.assertEqual(self.app.group_meta[picked[0]][2], p2)
+        status = self.app.status_var.get()
+        self.assertIn("1 个", status, status)
+        self.assertNotIn("2.24 MB", status, f"体积被双算了：{status}")
+        self.assertIn(m.human_size(1174149), status, status)
+        self.assertEqual(self.app.btn_del.cget("text"), "移入回收站 (1)",
+                         "按钮计数要和实际会删的文件数一致")
+
+    def test_summary_bar_reports_free_groups_and_pending(self):
+        res = m.ScanResult()
+        res.scanned, res.seconds = 4, 0.1
+        res.content_groups = [[(rf"D:\f\{c}.bin", sz, f"{c}.bin")
+                               for c, sz in (("a", 2048), ("b", 1024))]]
+        res.meta_groups = [{"name": "a.mp4", "size": 4096, "dur": 20.0,
+                            "paths": [r"D:\f\a.mp4", r"D:\f\b.mp4"], "verified": "unchecked"}]
+        self.app.result = res
+        self.app.render()
+        self.assertEqual(self.app.stat_free[0].cget("text"), m.human_size(res.wasted_bytes))
+        self.assertEqual(self.app.stat_groups[0].cget("text"), "2")
+        self.assertEqual(self.app.stat_pending[0].cget("text"), "1",
+                         "未校验的组必须计入「待确认」，这是诚实标注的入口")
+
+    def test_zebra_alternates_across_the_whole_table(self):
+        """斑马纹按全表序号取模：跨组连排时节奏不能被打断。"""
+        res = m.ScanResult()
+        res.content_groups = [
+            [(rf"D:\fake\g{g}\f{k}.bin", 10 + k, f"f{k}.bin") for k in range(2)]
+            for g in range(3)]
+        self.app.result = res
+        self.app.render()
+        seq = [tuple(self.app.tree.item(n, "tags"))[0] for n in self._walk()
+               if len(self.app.group_meta.get(n, ())) == 3]
+        self.assertEqual(seq, ["file", "file_alt"] * 3, f"跨组错乱: {seq}")
+
+    def test_theme_and_density_switch_repaint_live(self):
+        """换主题要真的把 tag 配色重下发一遍；换密度要改到 rowheight。"""
+        light_bg = self.app.tree.tag_configure("section", "background")
+        self.app.theme_mode = "dark"
+        self.app._theme_now()
+        self.assertNotEqual(self.app.tree.tag_configure("section", "background"), light_bg,
+                            "换主题后分区行配色必须跟着变")
+        self.assertEqual(self.app.t["name"], "dark")
+        self.app.theme_mode = "light"
+        self.app._theme_now()
+        self.assertEqual(self.app.tree.tag_configure("section", "background"), light_bg)
+        self.app.density_var.set("紧凑")
+        self.app._on_density()
+        self.assertEqual(int(self.app.style.configure("Treeview", "rowheight")), 22)
+        self.app.density_var.set("标准")
+        self.app._on_density()
+        self.assertEqual(int(self.app.style.configure("Treeview", "rowheight")), 26)
+
+    def test_video_group_verdict_says_same_content(self):
+        """功能二的组就是「感知同一内容、只是分辨率/码率/名字不同」。
+        结论列曾经硬编码成「◇ 内容不同」，和标题里的「同内容」自相矛盾。"""
+        res = m.ScanResult()
+        p1, p2 = r"D:\fake\大片_1080p.mkv", r"D:\fake\大片_手机版.mp4"
+        res.video_groups = [{"items": [
+            {"path": p1, "name": "大片_1080p.mkv", "size": 4096, "w": 1920, "h": 1080,
+             "dur": 30.0, "sim": 99.0, "relation": "same"},
+            {"path": p2, "name": "大片_手机版.mp4", "size": 2048, "w": 720, "h": 1280,
+             "dur": 30.0, "sim": 98.0, "relation": "same"}],
+            "dur": 30.0, "avg_sim": 98.5, "kind": "same"}]
+        self.app.result = res
+        self.app.render()
+        grp = next(n for n in self._walk() if len(self.app.group_meta.get(n, ())) == 2)
+        title = self.app.tree.item(grp, "text")
+        verdict = self.app.tree.item(grp, "values")[m.COL_IDX["verdict"]]
+        self.assertIn("同内容", title)
+        self.assertIn("同内容", verdict, f"结论列必须说同一件事：{verdict}")
+        self.assertNotIn("内容不同", verdict, f"和标题自相矛盾：{verdict}")
+        # 合集收录的组另给一个结论
+        res.video_groups[0]["kind"] = "contains"
+        res.video_groups[0]["contains"] = {(p2, p1): {"start": 6.0, "coverage": 0.3,
+                                                      "mean": 1.0, "matched": 1.0}}
+        self.app.render()
+        grp = next(n for n in self._walk() if len(self.app.group_meta.get(n, ())) == 2)
+        self.assertIn("合集收录",
+                      self.app.tree.item(grp, "values")[m.COL_IDX["verdict"]])
+
+    def test_clam_base_theme_is_required(self):
+        """整套自定义配色只在 clam 下生效，vista 会一律忽略 —— 这是地基，别退回。"""
+        self.assertEqual(self.app.style.theme_use(), "clam")
+
+    def _long_path_group(self):
+        """造一组路径长到必须中段省略的内容重复文件。"""
+        core = "很长" * 24
+        paths = [rf"D:\fake\{core[:20]}x{core[21:]}\keep{i}.bin" for i in range(3)]
+        res = m.ScanResult()
+        res.content_groups = [list(zip(paths, [1024] * 3, ["keep.bin"] * 3))]
+        self.app.result = res
+        self.app.render()
+        return res
+
+    def test_tooltip_restores_the_full_path(self):
+        """省略掉的中间段必须能从悬停提示里找回来（提示条是 Toplevel，截图抓不到，只能测数据）。"""
+        self._long_path_group()
+        node = next(iter(self.app._full_path))
+        full = self.app._full_path[node]
+        shown = self.app.tree.item(node, "values")[m.COL_IDX["path"]]
+        self.assertIn("…", shown)
+
+        class _Ev:
+            x_root, y_root = 200, 200
+
+        self.app._show_tip(node, _Ev())
+        self.assertIsNotNone(self.app._tip, "悬停应当弹出提示条")
+        label = self.app._tip.winfo_children()[0]
+        self.assertEqual(label.cget("text"), full, "提示条必须给回完整路径")
+        self.app._hide_tip()
+        self.assertIsNone(self.app._tip)
+
+    def test_reellipsize_follows_the_column_width(self):
+        """把路径列拉宽后要少裁，收窄后要多裁（只重算视口内的行）。"""
+        self._long_path_group()
+        nodes = list(self.app._full_path)
+        self.app.tree.column("path", width=1400)
+        self.app._reellipsize_visible()
+        wide = [self.app.tree.item(n, "values")[m.COL_IDX["path"]] for n in nodes]
+        self.app.tree.column("path", width=170)
+        self.app._reellipsize_visible()
+        narrow = [self.app.tree.item(n, "values")[m.COL_IDX["path"]] for n in nodes]
+        self.assertNotEqual(wide, narrow, "列宽变了省略必须跟着变")
+        self.assertTrue(all(len(a) <= len(b) for a, b in zip(narrow, wide)),
+                        "收窄后只能裁得更短")
+
+    def test_checkbox_indicator_images_are_kept_alive(self):
+        """自定义勾选图标挂在 root 上：ttk.Style 无参构造会沿用上一个解释器的样式表。"""
+        self.assertTrue(hasattr(self.root, "_uix_check"))
+        self.assertEqual(set(self.root._uix_check), {"off", "on", "dis"})
+        self.app.theme_mode = "dark"
+        self.app._theme_now()
+        self.assertEqual(self.root._uix_check["on"].get(8, 8)[:3], (255, 255, 255),
+                         "换主题要原地重画同一批图，而不是重建 element")
 
 
 # ==========================================================================
@@ -1043,6 +1328,310 @@ class ResampleGridTest(unittest.TestCase):
         self.assertEqual(m._resample_to_grid(["a"], [0.0], 3.0), (["a"], [0.0], False))
         self.assertEqual(m._resample_to_grid([], [], 3.0), ([], [], False))
 
+
+# ==========================================================================
+# 15. 7 小时合集：抽帧网格 / 管线路由 / 放大提示（DENSE_MAX_FRAMES = 30000）
+# ==========================================================================
+class LongCollectionGridTest(unittest.TestCase):
+    """7 小时合集按 1 秒抽帧 = 25200 帧，必须落在 DENSE_MAX_FRAMES 以内。
+
+    上限原为 2000：7 小时被放大成 12.6 秒 1 帧，30 秒的片段只剩 2 帧，
+    滑窗里 n<3 基本判不出来——用户实测报的就是这个。
+    """
+
+    def test_cap_covers_seven_hours_at_one_second(self):
+        self.assertGreaterEqual(m.DENSE_MAX_FRAMES, 7 * 3600,
+                                "7 小时@1 秒必须原样取样，不被自动放大")
+
+    def test_seven_hour_video_keeps_requested_interval(self):
+        """_via_ffmpeg 对 7 小时视频：eff 间隔仍是请求值，max_frames 用上限。"""
+        seen = {}
+
+        def fake_extract(exe, path, interval, hash_size, hw, stop=None, max_frames=None):
+            seen["interval"] = interval
+            seen["max_frames"] = max_frames
+            return ["aa", "bb"], [0.0, interval]
+
+        real_extract = m.ff_extract_hashes
+        m.ff_extract_hashes = fake_extract
+        try:
+            entry = m._via_ffmpeg(None, "ffmpeg", r"D:\fake\七小时合集.mp4",
+                                  {"dur": 7 * 3600.0, "w": 1920, "h": 1080,
+                                   "fps": 30.0, "codec": "h264"},
+                                  "auto", m.HASH_SIZE, None, interval=1.0)
+        finally:
+            m.ff_extract_hashes = real_extract
+        self.assertEqual(seen["interval"], 1.0, "7 小时@1 秒的网格被放大了")
+        self.assertEqual(seen["max_frames"], m.DENSE_MAX_FRAMES)
+        self.assertEqual(entry["interval"], 1.0)
+        self.assertEqual(len(entry["hash"]), 2)
+
+    def test_interval_still_enlarges_beyond_cap(self):
+        """超过 8.3 小时仍要放大：安全阀有效，不会无上限取帧。"""
+        seen = {}
+
+        def fake_extract(exe, path, interval, hash_size, hw, stop=None, max_frames=None):
+            seen["interval"] = interval
+            return ["aa", "bb"], [0.0, interval]
+
+        real_extract = m.ff_extract_hashes
+        m.ff_extract_hashes = fake_extract
+        try:
+            m._via_ffmpeg(None, "ffmpeg", r"D:\fake\九小时合集.mp4",
+                          {"dur": 9 * 3600.0, "w": 1920, "h": 1080,
+                           "fps": 30.0, "codec": "h264"},
+                          "auto", m.HASH_SIZE, None, interval=1.0)
+        finally:
+            m.ff_extract_hashes = real_extract
+        self.assertGreater(seen["interval"], 1.0, "超长视频必须继续自动放大间隔")
+
+
+class LongCollectionRouteTest(unittest.TestCase):
+    """「7 小时合集 + 一堆小片段」的混批：中位数被拉低也不能改走 cv2 seek。"""
+
+    def test_mixed_batch_keeps_ffmpeg(self):
+        sizes = [2 * 1024 * 1024] * 10 + [8 * 1024 ** 3]   # 8GB ≈ 7 小时 1080p
+        use, why = m.route_pipeline(sizes, "auto")
+        self.assertTrue(use, f"大合集被路由去 cv2 seek 了: {why}")
+
+    def test_all_small_batch_uses_cv2(self):
+        use, why = m.route_pipeline([2 * 1024 * 1024] * 10, "auto")
+        self.assertFalse(use)
+        self.assertIn("小文件", why)
+
+    def test_median_large_batch_uses_ffmpeg(self):
+        use, _ = m.route_pipeline([30 * 1024 * 1024] * 4, "auto")
+        self.assertTrue(use)
+
+    def test_empty_batch_defaults_to_ffmpeg(self):
+        use, _ = m.route_pipeline([], "auto")
+        self.assertTrue(use)
+
+
+class IntervalEnlargementNoteTest(unittest.TestCase):
+    """间隔被放大必须如实提示，否则用户只看到「漏检」不知道取样变粗。"""
+
+    def _entries(self, intervals):
+        return {f"p{i}": ((f"p{i}", 1, "n"), {"interval": iv, "hash": []})
+                for i, iv in enumerate(intervals)}
+
+    def test_note_when_enlarged(self):
+        note = m.interval_enlargement_note(self._entries([1.0, 12.6]), 1.0)
+        self.assertIn("12.6", note)
+        self.assertIn("p1", note)
+        self.assertIn("可能漏检", note)
+
+    def test_none_when_all_within_request(self):
+        self.assertIsNone(m.interval_enlargement_note(self._entries([1.0, 1.0]), 1.0))
+
+    def test_none_for_empty(self):
+        self.assertIsNone(m.interval_enlargement_note({}, 1.0))
+
+
+# ==========================================================================
+# 16. 「缓存清单」按钮：cache_inventory 清单 + 缓存内容弹窗
+# ==========================================================================
+class CacheInventoryTest(unittest.TestCase):
+    """cache_inventory：条目/指纹/标签计数、六档状态、损坏与缺失文件的兜底。"""
+
+    def setUp(self):
+        self.d = temp_dir()
+        self.addCleanup(rm_rf, self.d)
+        self.vpath = os.path.join(self.d, "similar_video_cache.json")
+        self.cpath = os.path.join(self.d, "content_hash_cache.json")
+
+    def _file(self, name, blob=b"x" * 4096):
+        p = os.path.join(self.d, name)
+        with open(p, "wb") as fh:
+            fh.write(blob)
+        return p
+
+    def test_video_inventory_counts_and_statuses(self):
+        ok = self._file("ok.mp4")
+        changed = self._file("changed.mp4")
+        gone = self._file("gone.mp4")
+        gone_key = m.video_cache_key(gone, m.cache_tag("uni", 12, 32, 0))
+        os.remove(gone)                      # 先取键再删：video_cache_key 要 stat
+        cache = {
+            # 有效：整片指纹，版本对、文件没动
+            m.video_cache_key(ok, m.cache_tag("uni", 12, 32, 0)):
+                {"hash": ["0" * 16] * 3, "dur": 10.0, "v": m.CACHE_VERSION},
+            # 有效：容器元数据（没有 hash，mv 对）
+            m.video_cache_key(ok, m.cache_tag("meta", 0, 0, 0)):
+                {"dur": 10.0, "mv": m.META_VERSION},
+            # 文件已变动：键里的大小对不上（改一个数模拟文件被改过）
+            f"{changed}|{os.path.getsize(changed) + 1}"
+            f"|{os.stat(changed).st_mtime_ns}|uni:12:h32:f0":
+                {"hash": ["0" * 16], "dur": 10.0, "v": m.CACHE_VERSION},
+            # 文件已删除
+            gone_key:
+                {"hash": ["0" * 16], "dur": 10.0, "v": m.CACHE_VERSION},
+            # 版本过旧：v 对不上，扫了也不会命中
+            m.video_cache_key(ok, m.cache_tag("cv", 2, 32, 30000)):
+                {"hash": ["0" * 16], "dur": 10.0, "v": m.CACHE_VERSION - 1},
+            # 数据不完整：指纹条目没有 hash 列表
+            m.video_cache_key(ok, m.cache_tag("uni", 24, 32, 0)):
+                {"dur": 10.0, "v": m.CACHE_VERSION},
+            # 键畸形：拆不出 4 段，永不会命中
+            "not-a-key": {"hash": ["0" * 16], "v": m.CACHE_VERSION},
+        }
+        with open(self.vpath, "w", encoding="utf-8") as fh:
+            json.dump(cache, fh)
+        info = m.cache_inventory(self.vpath, self.cpath)["video"]
+        self.assertEqual(info["entries"], 7)
+        self.assertEqual(info["hashes"], 7)            # 3+1+1+1+1，键畸形那条也占地方
+        self.assertEqual(info["usable"], 2)
+        self.assertEqual(info["tags"], {"uni:12:h32:f0": 3, "meta:0:h0:f0": 1,
+                                        "cv:2:h32:f30000": 1, "uni:24:h32:f0": 1,
+                                        "": 1})
+        self.assertEqual(info["counts"], {
+            "有效": 2, "文件已变动": 1, "文件已删除": 1,
+            "版本过旧": 1, "数据不完整": 1, "键畸形": 1})
+        self.assertEqual(len(info["rows"]), 7)
+        by_status = {}
+        for kind, fpath, tag, n_hash, size, mtime_ns, status in info["rows"]:
+            by_status.setdefault(status, []).append((kind, tag))
+        self.assertEqual(by_status["有效"],
+                         [("整片指纹", "uni:12:h32:f0"), ("容器元数据", "meta:0:h0:f0")])
+        self.assertIn(("合集指纹·逐帧定位", "cv:2:h32:f30000"), by_status["版本过旧"])
+        # 类型人话与 mtime 格式化
+        self.assertIn(("容器元数据", "meta:0:h0:f0"), by_status["有效"])
+        self.assertEqual(m._fmt_cache_mtime(0), "—")
+
+    def test_content_inventory(self):
+        ok = self._file("a.bin")
+        other = self._file("c.bin")
+        gone = self._file("b.bin")
+        os.remove(gone)
+        cache = {
+            m.content_cache_key(ok): "a" * 40,
+            f"{gone}|1|2": "b" * 40,                 # 文件已删除
+            f"{ok}|999|1": "c" * 40,                 # 文件已变动（大小对不上）
+            "junk": "d" * 40,                        # 键畸形
+            m.content_cache_key(other): "",          # 数据不完整（摘要为空）
+        }
+        with open(self.cpath, "w", encoding="utf-8") as fh:
+            json.dump(cache, fh)
+        info = m.cache_inventory(self.vpath, self.cpath)["content"]
+        self.assertEqual(info["entries"], 5)
+        self.assertEqual(info["usable"], 1)
+        self.assertIsNone(info["hashes"])            # 内容缓存没有「指纹」这个概念
+        self.assertEqual(info["counts"], {
+            "有效": 1, "文件已删除": 1, "文件已变动": 1,
+            "键畸形": 1, "数据不完整": 1})
+        self.assertEqual({r[0] for r in info["rows"]}, {"内容哈希"})
+
+    def test_missing_and_corrupt_files(self):
+        inv = m.cache_inventory(os.path.join(self.d, "nope.json"),
+                                os.path.join(self.d, "nope2.json"))
+        for info in inv.values():
+            self.assertFalse(info["exists"])
+            self.assertEqual(info["entries"], 0)
+            self.assertEqual(info["rows"], [])
+        # 损坏的 JSON：当空缓存，不炸（load_*_cache 的兜底）
+        with open(self.vpath, "w", encoding="utf-8") as fh:
+            fh.write("{not json")
+        info = m.cache_inventory(self.vpath, self.cpath)["video"]
+        self.assertTrue(info["exists"])
+        self.assertEqual(info["entries"], 0)
+
+
+class CacheDialogTest(unittest.TestCase):
+    """「缓存清单」按钮：无头建 App，验证弹窗的表格、摘要、状态栏与空态。"""
+
+    def setUp(self):
+        try:
+            self.root = tk.Tk()
+        except tk.TclError as exc:
+            self.skipTest(f"没有可用的显示环境：{exc}")
+        self.root.withdraw()
+        self.app = m.App(self.root)
+        _TK_KEEP.append((self.root, self.app))   # 钉住，防跨测试 GC 崩溃
+
+    def tearDown(self):
+        pass        # 钉住就不销毁，销毁=给崩溃留口子
+
+    def _walk(self, pred, w=None):
+        """深度优先找第一个满足 pred 的后代控件。"""
+        w = self.app._cache_win if w is None else w
+
+        def rec(node):
+            if pred(node):
+                return node
+            for c in node.winfo_children():
+                r = rec(c)
+                if r is not None:
+                    return r
+            return None
+        return rec(w)
+
+    def _collect(self, cls):
+        """深度优先收集弹窗里所有某类控件（找 Treeview / Button / Label 用）。"""
+        out = []
+
+        def rec(node):
+            for c in node.winfo_children():
+                if isinstance(c, cls):
+                    out.append(c)
+                rec(c)
+        rec(self.app._cache_win)
+        return out
+
+    def _make_caches(self):
+        d = temp_dir()
+        self.addCleanup(rm_rf, d)
+        f = os.path.join(d, "v.mp4")
+        with open(f, "wb") as fh:
+            fh.write(b"x" * 8192)
+        vpath = os.path.join(d, "v.json")
+        cpath = os.path.join(d, "c.json")
+        with open(vpath, "w", encoding="utf-8") as fh:
+            json.dump({m.video_cache_key(f, m.cache_tag("uni", 12, 32, 0)):
+                       {"hash": ["0" * 16] * 4, "dur": 5.0,
+                        "v": m.CACHE_VERSION}}, fh)
+        with open(cpath, "w", encoding="utf-8") as fh:
+            json.dump({m.content_cache_key(f): "a" * 40}, fh)
+        return vpath, cpath
+
+    def test_dialog_lists_entries_and_summary(self):
+        vpath, cpath = self._make_caches()
+        self.app.show_cache(vpath, cpath)
+        win = self.app._cache_win
+        self.assertIsNotNone(win, "点了「读取缓存」应当弹出内容窗")
+        tree = self._walk(lambda w: isinstance(w, tk.ttk.Treeview))
+        self.assertIsNotNone(tree)
+        rows = tree.get_children()
+        self.assertEqual(len(rows), 2, "视频指纹 1 条 + 内容哈希 1 条")
+        self.assertEqual(sorted(tree.item(r, "values")[6] for r in rows),
+                         ["有效", "有效"])
+        # 摘要里要出现管线标签与状态——「缓存好像没了」的排查入口
+        summary = "\n".join(w.cget("text") for w in self._collect(tk.Label))
+        self.assertIn("uni:12:h32:f0", summary)
+        self.assertIn("有效", summary)
+        # 底部三个动作钮齐备
+        buttons = {w.cget("text") for w in self._collect(tk.ttk.Button)}
+        self.assertLessEqual({"导出CSV", "刷新", "关闭"}, buttons)
+        # 状态栏给总账
+        self.assertIn("视频指纹 1 条", self.app.status_var.get())
+        self.assertIn("可用 1", self.app.status_var.get())
+        # 刷新：关旧开新，读的是同一对缓存文件，行数不变
+        self.app._refresh_cache_dialog()
+        self.assertIsNot(self.app._cache_win, win)
+        self.assertFalse(win.winfo_exists(), "刷新要先关掉旧窗")
+        tree2 = self._walk(lambda w: isinstance(w, tk.ttk.Treeview))
+        self.assertEqual(len(tree2.get_children()), 2)
+
+    def test_no_cache_shows_info_and_no_dialog(self):
+        shown = []
+        orig = m.messagebox.showinfo
+        m.messagebox.showinfo = lambda *a, **k: shown.append(a)
+        try:
+            self.app.show_cache(os.path.join(tempfile.gettempdir(), "definitely-missing-v.json"),
+                                os.path.join(tempfile.gettempdir(), "definitely-missing-c.json"))
+        finally:
+            m.messagebox.showinfo = orig
+        self.assertTrue(shown, "没有缓存时应当提示，而不是弹个空窗")
+        self.assertIsNone(self.app._cache_win)
 
 
 if __name__ == "__main__":

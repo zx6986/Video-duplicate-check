@@ -57,8 +57,8 @@ import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 from tkinter import font as tkfont
 
-APP_TITLE = "视频重复对比工具 v0.3.0"
-APP_VERSION = "0.3.0"
+APP_TITLE = "视频重复对比工具 v0.3.1"
+APP_VERSION = "0.3.1"
 CHUNK_SIZE = 4 * 1024 * 1024        # 哈希读取块加大到 4MB：大文件少 4 倍系统调用，磁盘更友好
 HEAD_LIMIT = 128 * 1024             # 第一轮只读文件头 128KB 做快速比对
 UNITS = ["B", "KB", "MB", "GB", "TB", "PB"]
@@ -402,23 +402,35 @@ DEFAULT_FRAMES = 12          # 整片比对每个视频抽多少帧
 DEFAULT_DIST = 10.0          # 平均汉明距离上限（0~64，越小越严格）
 DEFAULT_DURATION_TOL = 0.10  # 时长容差，超过就不必比对
 DEFAULT_MIN_SECONDS = 3.0    # 跳过太短的片段
-CACHE_VERSION = 5            # 抽帧/哈希方式变更时递增，旧缓存自动作废
+CACHE_VERSION = 6            # 抽帧/哈希方式变更时递增，旧缓存自动作废
 # 缓存里最多留多少个指纹。密集模式单个视频最多 DENSE_MAX_FRAMES 帧，按指纹数
 # （而不是条目数）限量才真正反映 JSON 的体积上限。
 # 上限从 200 万降到 50 万：实测单个 16 位十六进制指纹串占 57 字节，200 万指纹光是
 # 常驻内存就要约 139 MB、JSON 约 36 MB，而每次扫描结束都会整体重写一遍。
-# 50 万 ≈ 35 MB 内存 / 9 MB JSON，仍够缓存 250 个「2000 帧」的长视频。
-CACHE_MAX_HASHES = 500_000
+# 50 万 ≈ 35 MB 内存 / 9 MB JSON，但只够缓存 16 个「7 小时 @1 秒 = 2.5 万帧」的
+# 合集——被挤掉就要重解 7 小时。所以抬到 100 万 ≈ 17 MB JSON / 65 MB 内存，
+# 够缓存约 40 个超长合集，短视频用户不受影响（他们的指纹本来就远不到上限）。
+CACHE_MAX_HASHES = 1_000_000
 # 内容哈希缓存（blake2b 全文摘要）的条目上限。单个条目约「路径 + 40 位摘要」≈ 150 字节，
 # 30 万条 ≈ 45 MB JSON——与指纹缓存同量级，够覆盖大多数素材库；超了丢最旧的一批。
 CONTENT_CACHE_MAX = 300_000
 HASH_SIZE = 32               # 算 pHash 前先把帧缩到这个边长（32×32 灰度）
-DENSE_MAX_FRAMES = 2000      # 密集模式单个视频的指纹上限（超长视频自动放大抽帧间隔）
+# 密集模式单个视频的指纹上限（超长视频自动放大抽帧间隔）。
+# 原为 2000：7 小时合集 = 25200 秒 / 2000 = 12.6 秒 1 帧，30 秒的片段只剩 2 帧，
+# 短片段在长合集里必然漏检（用户实测报的就是这个）。
+# 抬到 30000 的理由：**放大间隔省不下任何解码时间**——ffmpeg 的 fps 滤镜是先整片
+# 顺序解码、再按间隔丢帧，抽 1 帧和抽 12 帧的解码量完全一样；多出来的成本只有
+# pHash 计算（25200 帧约 1~2 秒，对比 7 小时的解码时间可忽略）和缓存体积。
+# 30000 ≈ 8.3 小时 @1 秒，够覆盖 7 小时合集按 1 秒原样取样。
+DENSE_MAX_FRAMES = 30000
 # v4：密集抽帧改走 ffmpeg 顺序解码管线（哈希与 v3 的 cv2 seek 管线不通用，
 #     缓存键也按管线分开，避免混用导致漏检）。
 # v5：缓存键把 hash_size / max_frames 也带上，mtime 改用纳秒（同一秒内改写不再复用
 #     旧指纹）。键格式一变，旧条目自然失效，不需要用户手工清缓存。
-# v6：新增「元数据条目」（功能一只读容器信息，条目形状是 {dur,w,h,fps,codec}，
+# v6：密集抽帧上限 2000 → 30000（DENSE_MAX_FRAMES）。长合集的抽帧网格整个变了，
+#     旧的 ff:/cv: 条目必须作废——虽然 max_frames 已在键里、混用不会算错，但留着
+#     只会白占缓存额度。递增版本号让它们一次性自然失效。
+# v6 同期：新增「元数据条目」（功能一只读容器信息，条目形状是 {dur,w,h,fps,codec}，
 #     没有 hash）。读写都用 meta: 前缀的独立键 + 独立的命中函数，与指纹条目
 #     互不污染，所以旧指纹缓存继续有效，CACHE_VERSION 不必递增。
 META_VERSION = 1                 # 元数据读取方式变更时递增（与指纹缓存互不影响）
@@ -509,14 +521,14 @@ def _creationflags_idle() -> int:
 
 
 def ff_extract_hashes(exe: str, path: str, interval: float, hash_size: int,
-                      hw: str | None, stop=None, max_frames: int = 6000):
+                      hw: str | None, stop=None, max_frames: int = DENSE_MAX_FRAMES):
     """ffmpeg 顺序解码 + 按固定间隔抽帧 + 缩到 hash_size 灰度，逐帧算 pHash。
 
     返回 (hashes, stamps)；hashes 是 16 位十六进制字符串列表，stamps 是每帧秒数。
     - 只回传 hash_size×hash_size 的小帧（45 帧才 46KB），管道搬运开销可忽略；
-    - `-threads` + IDLE 优先级：CPU 解码限 2 线程（顺序解码吃不满多核，限住只是不抢
-      前台）；走显卡解码时放宽到 8（解码在 GPU，CPU 闲着，限太死反而拖慢缩放与格式
-      转换，实测 HEVC 快 20%）。IDLE 优先级保证整进程始终让路给前台程序；
+    - `-threads` 按整机核数缩放（32 核机器 → 8）：实测顺序解码同样吃得满多核，
+      本机 1080p60 3 分钟片段 2 线程 21.2s → 8 线程 10.0s（2.1x），3 路并发 × 8
+      线程也只占 24/32 核；IDLE 优先级保证整进程始终让路给前台程序；
     - hw 非 None 时加 `-hwaccel` 走显卡解码（解码搬到 GPU，CPU 时间几乎为零；
       实测同一管线内 GPU 与 CPU 解出的帧 pHash 差异 ≤1 bit——GPU 缩放器的取整
       和软解不同，但阈值是 10/64，这个量级不影响分组，缓存可共用）；
@@ -525,12 +537,14 @@ def ff_extract_hashes(exe: str, path: str, interval: float, hash_size: int,
     import numpy as np  # cv2 的依赖，必随 opencv-python 存在
     cv2 = load_cv2()
     hasher = cv2.img_hash.PHash_create()
-    # CPU 解码限 2 线程：顺序解码吃不满多核，限住只为不抢前台。
-    # GPU 解码时画面解码在显卡上、CPU 本来就闲，再限 2 线程只会拖慢后端的缩放/
-    # 格式转换——实测 HEVC 1080p 30s：cuda+threads2 = 1601ms，cuda+threads8 = 1340ms
-    #（快 20%），所以按是否走显卡区分线程数。
+    # 解码线程数按整机核数缩放：顺序解码同样吃得满多核——实测本机 1080p60
+    # 3 分钟片段 2 线程 21.2s → 8 线程 10.0s（2.1x），3 路并发 × 8 线程也只占
+    # 24/32 核。按 核数//3（收录模式最多 3 路并发）缩放，给小机器留余地不超订；
+    # 进程仍是 IDLE 优先级，不抢前台。显卡解码时 CPU 只做缩放/格式转换，
+    # 线程同样放宽（实测 HEVC cuda+threads8 比 threads2 快 20%）。
+    threads = max(2, min(8, (os.cpu_count() or 4) // 3))
     cmd = [exe, "-hide_banner", "-loglevel", "error", "-nostdin", "-an",
-           "-threads", ("8" if hw else "2")]
+           "-threads", str(threads)]
     if hw:
         cmd += ["-hwaccel", hw]
     cmd += ["-i", path,
@@ -753,6 +767,179 @@ def save_content_cache(path: str, cache: dict) -> None:
 
 
 # --------------------------------------------------------------------------
+# 缓存清单（「缓存清单」按钮）：把两个缓存文件读成可展示的结构
+#
+# 存在的理由：缓存「好像在不在、能用多少」只能打开 JSON 翻，而键里带
+# 路径|大小|mtime|管线标签 四段，人肉看不出名堂。这里按标签分组计数、
+# 逐条判定下次扫描还能不能命中——排查「缓存是不是丢了」的标准入口：
+# 上次勾了合集收录存下的是 ff:/cv: 键，这次没勾就走 uni:，两边永远
+# 互不命中，观感就是缓存没了，其实两边都躺在那儿。
+# --------------------------------------------------------------------------
+# 条目的五档「用不了」原因 + 两档异常（键畸形 / 数据不完整）：
+#   有效        文件没动、版本对、形状对——下次扫描真的能命中
+#   文件已变动  键里的大小/mtime 与磁盘不一致（改过、移动过、被重编码）
+#   文件已删除  文件没了，条目是死重
+#   版本过旧    条目还是旧算法版本的（v / mv 对不上），扫了也不会命中
+#   数据不完整  指纹条目没有 hash 列表 / 元数据条目没有 dur
+#   键畸形      键拆不出 路径|大小|mtime[|标签]（手改过或上游 bug），永不会命中
+CACHE_STATUS_DEAD = "文件已删除"
+CACHE_STATUS_CHANGED = "文件已变动"
+CACHE_STATUS_STALE = "版本过旧"
+CACHE_STATUS_PARTIAL = "数据不完整"
+CACHE_STATUS_BADKEY = "键畸形"
+CACHE_STATUS_OK = "有效"
+
+_CACHE_KIND_LABELS = {
+    "meta": "容器元数据",
+    "uni": "整片指纹",
+    "ff": "合集指纹·顺序解码",
+    "cv": "合集指纹·逐帧定位",
+}
+
+
+def _cache_kind_label(tag: str) -> str:
+    """管线标签 → 人话。标签形如 uni:12:h32:f0，冒号前那段才是种类。"""
+    kind = tag.split(":", 1)[0] if tag else ""
+    return _CACHE_KIND_LABELS.get(kind, "其他")
+
+
+def _split_cache_key(key, tagged: bool):
+    """缓存键 → (路径, 大小, mtime_ns, 标签或 None)；拆不动返回 None。
+
+    tagged：视频缓存键是 路径|大小|mtime_ns|标签（4 段），内容缓存是
+    路径|大小|mtime_ns（3 段）。Windows 文件名不允许出现 "|"，所以按段数
+    拆分是安全的（与 save_video_cache 的 rsplit 同思路）。
+    """
+    if not isinstance(key, str):
+        return None
+    parts = key.rsplit("|", 3) if tagged else key.rsplit("|", 2)
+    if len(parts) != (4 if tagged else 3):
+        return None
+    try:
+        return parts[0], int(parts[1]), int(parts[2]), (parts[3] if tagged else None)
+    except ValueError:
+        return None
+
+
+def _file_state(path: str, size: int, mtime_ns: int) -> str | None:
+    """None = 文件与键里记录的一致；否则是用不了的原因（删除/变动）。"""
+    try:
+        st = os.stat(path)
+    except OSError:
+        return CACHE_STATUS_DEAD
+    if st.st_size != size or st.st_mtime_ns != mtime_ns:
+        return CACHE_STATUS_CHANGED
+    return None
+
+
+def _video_entry_verdict(tag: str, entry: dict) -> str | None:
+    """None = 下次扫描能命中；否则是用不了的原因。
+
+    与 _cache_hit / _meta_hit 严格同口径：指纹条目（uni/ff/cv）要有
+    hash 且 v == CACHE_VERSION；元数据条目（meta）要有 dur、没有 hash
+    且 mv == META_VERSION。两者形状不同，混放会互相误判，所以按标签
+    前缀分流，不按条目内容猜。
+    """
+    if not isinstance(entry, dict):
+        return CACHE_STATUS_PARTIAL
+    if tag.split(":", 1)[0] == "meta":
+        if entry.get("dur") and not entry.get("hash"):
+            return None if entry.get("mv") == META_VERSION else CACHE_STATUS_STALE
+        return CACHE_STATUS_PARTIAL
+    if entry.get("hash"):
+        return None if entry.get("v") == CACHE_VERSION else CACHE_STATUS_STALE
+    return CACHE_STATUS_PARTIAL
+
+
+def _video_inventory(path: str) -> dict:
+    """similar_video_cache.json 的清单。文件不存在时返回 exists=False 的空账。"""
+    info = {"path": path, "exists": os.path.exists(path), "size": 0, "entries": 0,
+            "hashes": 0, "tags": {}, "usable": 0, "counts": {}, "rows": []}
+    if not info["exists"]:
+        return info
+    try:
+        info["size"] = os.path.getsize(path)
+    except OSError:
+        pass
+    cache = load_video_cache(path)
+    info["entries"] = len(cache)
+    for key, entry in cache.items():
+        parts = _split_cache_key(key, tagged=True)
+        if parts is None:
+            # 键拆不动：永不会命中，但它照样占着缓存文件里的地方，指纹数要如实计
+            status = CACHE_STATUS_BADKEY
+            fpath, size, mtime_ns, tag = (key if isinstance(key, str) else ""), 0, 0, ""
+            n_hash = len(entry.get("hash") or []) if isinstance(entry, dict) else 0
+        else:
+            fpath, size, mtime_ns, tag = parts
+            n_hash = len(entry.get("hash") or []) if isinstance(entry, dict) else 0
+            status = _file_state(fpath, size, mtime_ns)
+            if status is None:
+                status = _video_entry_verdict(tag, entry)
+        if status is None:
+            status = CACHE_STATUS_OK
+            info["usable"] += 1
+        info["counts"][status] = info["counts"].get(status, 0) + 1
+        info["tags"][tag] = info["tags"].get(tag, 0) + 1
+        info["hashes"] += n_hash
+        info["rows"].append((_cache_kind_label(tag), fpath, tag, n_hash,
+                             size, mtime_ns, status))
+    return info
+
+
+def _content_inventory(path: str) -> dict:
+    """content_hash_cache.json 的清单（键 3 段、值是摘要字符串，没有标签）。"""
+    info = {"path": path, "exists": os.path.exists(path), "size": 0, "entries": 0,
+            "hashes": None, "tags": {}, "usable": 0, "counts": {}, "rows": []}
+    if not info["exists"]:
+        return info
+    try:
+        info["size"] = os.path.getsize(path)
+    except OSError:
+        pass
+    cache = load_content_cache(path)
+    info["entries"] = len(cache)
+    for key, digest in cache.items():
+        parts = _split_cache_key(key, tagged=False)
+        if parts is None:
+            status = CACHE_STATUS_BADKEY
+            fpath, size, mtime_ns = (key if isinstance(key, str) else ""), 0, 0
+        else:
+            fpath, size, mtime_ns, _tag = parts
+            status = _file_state(fpath, size, mtime_ns)
+            if status is None and not (isinstance(digest, str) and digest):
+                status = CACHE_STATUS_PARTIAL
+        if status is None:
+            status = CACHE_STATUS_OK
+            info["usable"] += 1
+        info["counts"][status] = info["counts"].get(status, 0) + 1
+        info["rows"].append(("内容哈希", fpath, "", 1, size, mtime_ns, status))
+    return info
+
+
+def _fmt_cache_mtime(mtime_ns: int) -> str:
+    """缓存键里的 mtime_ns → 本地时间字符串；0（键畸形补位）显示成破折号。"""
+    if not mtime_ns:
+        return "—"
+    try:
+        return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(mtime_ns / 1e9))
+    except (OSError, OverflowError, ValueError):
+        return "—"
+
+
+def cache_inventory(video_path: str | None = None,
+                    content_path: str | None = None) -> dict:
+    """读取两个缓存文件，汇总成「缓存清单」弹窗用的清单（纯函数，便于测试）。
+
+    返回 {"video": info, "content": info}，info 的字段见 _video_inventory。
+    rows 每行 (类型, 文件, 管线标签, 指纹数, 文件大小, mtime_ns, 状态)，
+    状态取值见本文件顶部的六档常量。
+    """
+    return {"video": _video_inventory(video_path or video_cache_path()),
+            "content": _content_inventory(content_path or content_cache_path())}
+
+
+# --------------------------------------------------------------------------
 # 扫描检查点（断点续扫）：阶段边界写一份小存档，下次启动可跳过已完成阶段
 #
 # 与两个缓存的分工：指纹/哈希缓存回答「这个文件的指纹/摘要有了吗」，
@@ -869,6 +1056,335 @@ def groups_to_checkpoint(res: "ScanResult") -> dict:
         "inode_map": {p: list(v) for p, v in res.inode_map.items()},
         "video_stats": res.video_stats,
     }
+
+
+# --------------------------------------------------------------------------
+# 上次扫描结果（结果持久化）：让「读取缓存」无需重扫就能摊回上一次分组
+#
+# 与两个缓存的分工：指纹/哈希缓存回答「这个文件的指纹/哈希下次还能不能用」，
+# 这份存档回答「上次到底扫出了哪些组」。分组对象很小，抽帧指纹不进这里。
+#
+# 最重要的一条约束：**个别文件被删不能拖垮整份结果**。
+#   · JSON 不会因为文件消失而变；装载时不要求路径存在；
+#   · 逐组容错：某一段/某一组形状坏了只跳过那一组，其他照常显示；
+#   · 显示前才把「已不存在」的成员剔除（复用 prune_result，组不足 2 个自然消失），
+#     并如实报告跳过了几个——绝不因为一个路径 404 就整份读不出来。
+# --------------------------------------------------------------------------
+LAST_RESULT_VERSION = 1
+LAST_RESULT_FILE = "last_scan_result.json"
+
+
+def last_result_path() -> str:
+    return os.path.join(os.path.dirname(os.path.abspath(__file__)), LAST_RESULT_FILE)
+
+
+def save_last_result(res: "ScanResult", path: str | None = None,
+                     saved_at: str | None = None) -> bool:
+    """把结果分组写成 last_scan_result.json（临时文件 + 原子替换）。
+
+    只存分组与展示需要的附属信息（meta_map/hash_map/inode_map/参数摘要），
+    不存整份文件清单，也不存视频指纹——大文件都在另外两个缓存里。
+    写失败只返回 False，不影响扫描本身。
+    """
+    if res is None:
+        return False
+    data = {
+        "version": LAST_RESULT_VERSION,
+        "saved_at": saved_at or time.strftime("%Y-%m-%d %H:%M:%S"),
+        "root": getattr(res, "root", ""),
+        "options": dict(getattr(res, "options", {}) or {}),
+        "phase": res.phase,
+        "scanned": res.scanned,
+        "seconds": res.seconds,
+        "stopped": bool(res.stopped),
+        "video_note": res.video_note,
+        "errors": list(res.errors),
+        "meta_map": res.meta_map,
+        "hash_map": res.hash_map,
+        "groups": groups_to_checkpoint(res),
+    }
+    path = path or last_result_path()
+    tmp = f"{path}.tmp"
+    try:
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(data, fh, ensure_ascii=False)
+        os.replace(tmp, path)
+        return True
+    except Exception:
+        return False
+    finally:
+        if os.path.exists(tmp):
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+
+
+def load_last_result(path: str | None = None) -> dict | None:
+    """读上次结果存档；不存在 / 损坏 / 版本不符一律返回 None（当作没有）。"""
+    try:
+        with open(path or last_result_path(), "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+    except Exception:
+        return None
+    if not isinstance(data, dict) or data.get("version") != LAST_RESULT_VERSION:
+        return None
+    return data
+
+
+def _as_path_list(value) -> list[str]:
+    if not isinstance(value, (list, tuple)):
+        return []
+    return [p for p in value if isinstance(p, str) and p]
+
+
+def _as_file_group(value) -> list[tuple[str, int, str]]:
+    """一个内容重复/同名组 → [(路径, 字节, 文件名)]；坏成员逐条跳过。"""
+    out: list[tuple[str, int, str]] = []
+    if not isinstance(value, (list, tuple)):
+        return out
+    for f in value:
+        if not isinstance(f, (list, tuple)) or len(f) < 3:
+            continue
+        path, size, name = f[0], f[1], f[2]
+        if not isinstance(path, str) or not path:
+            continue
+        try:
+            size = int(size)
+        except (TypeError, ValueError):
+            continue
+        out.append((path, size,
+                    str(name) if name is not None else os.path.basename(path)))
+    return out
+
+
+_META_VERDICTS = ("identical", "different", "unchecked")
+
+
+def _as_meta_group(value) -> dict | None:
+    """三同组 → 内部形状；关键字段缺失就返回 None（只丢这一组）。"""
+    if not isinstance(value, dict):
+        return None
+    paths = _as_path_list(value.get("paths"))
+    if len(paths) < 2:
+        return None
+    try:
+        size, dur = int(value["size"]), float(value["dur"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    group = {
+        "name": str(value.get("name") or os.path.basename(paths[0])),
+        "size": size,
+        "dur": dur,
+        "paths": paths,
+        "verified": (value.get("verified")
+                     if value.get("verified") in _META_VERDICTS else "unchecked"),
+    }
+    if value.get("approx"):
+        group["approx"] = str(value["approx"])
+    return group
+
+
+def _as_video_row(value) -> dict | None:
+    if not isinstance(value, dict):
+        return None
+    path = value.get("path")
+    if not isinstance(path, str) or not path:
+        return None
+    try:
+        size = int(value.get("size") or 0)
+        dur = float(value.get("dur") or 0.0)
+        w = int(value.get("w") or 0)
+        h = int(value.get("h") or 0)
+    except (TypeError, ValueError):
+        return None
+    row = dict(value)
+    sim = value.get("sim")
+    try:
+        row["sim"] = float(sim) if sim is not None else None
+    except (TypeError, ValueError):
+        row["sim"] = None
+    row.update(path=path,
+               name=str(value.get("name") or os.path.basename(path)),
+               size=size, dur=dur, w=w, h=h)
+    return row
+
+
+def _as_video_group(value) -> dict | None:
+    """功能二组 → 内部形状（contains 元组键、edges 元组），坏行跳过。"""
+    if not isinstance(value, dict):
+        return None
+    items = [r for r in (_as_video_row(x) for x in (value.get("items") or [])) if r]
+    if len(items) < 2:
+        return None
+    contains: dict = {}
+    raw_contains = value.get("contains_list")
+    if isinstance(raw_contains, (list, tuple)):
+        for c in raw_contains:
+            if not isinstance(c, (list, tuple)) or len(c) < 3:
+                continue
+            short, long_, hit = c[0], c[1], c[2]
+            if not isinstance(short, str) or not isinstance(long_, str) \
+                    or not isinstance(hit, dict):
+                continue
+            detail = dict(hit)
+            try:
+                detail["start"] = float(detail.get("start") or 0.0)
+            except (TypeError, ValueError):
+                detail["start"] = 0.0
+            contains[(short, long_)] = detail
+    edges: list[tuple[str, str, float]] = []
+    for e in value.get("edges") or []:
+        if not isinstance(e, (list, tuple)) or len(e) < 3:
+            continue
+        a, b, sim = e[0], e[1], e[2]
+        if not isinstance(a, str) or not isinstance(b, str):
+            continue
+        try:
+            sim = float(sim)
+        except (TypeError, ValueError):
+            continue
+        edges.append((a, b, sim))
+    try:
+        dur = float(value.get("dur") or max(r["dur"] for r in items))
+    except (TypeError, ValueError):
+        dur = max(r["dur"] for r in items)
+    avg = value.get("avg_sim")
+    try:
+        avg = float(avg) if avg is not None else None
+    except (TypeError, ValueError):
+        avg = None
+    kind = value.get("kind")
+    if kind not in ("same", "contains"):
+        kind = "contains" if contains else "same"
+    group = dict(value)
+    group.pop("contains_list", None)
+    group.update(items=items, contains=contains, edges=edges,
+                 dur=dur, avg_sim=avg, kind=kind)
+    return group
+
+
+def _as_inode_map(value) -> dict:
+    out: dict = {}
+    if isinstance(value, dict):
+        for path, pair in value.items():
+            if not isinstance(path, str) or not isinstance(pair, (list, tuple)) \
+                    or len(pair) < 2:
+                continue
+            try:
+                out[path] = (int(pair[0]), int(pair[1]))
+            except (TypeError, ValueError):
+                continue
+    return out
+
+
+def last_result_to_scan(data: dict | None) -> "ScanResult | None":
+    """存档 → ScanResult。逐段容错：一段坏了只空着，不拖垮其他段。"""
+    if not isinstance(data, dict) or data.get("version") != LAST_RESULT_VERSION:
+        return None
+    res = ScanResult()
+    res.root = str(data.get("root") or "")
+    options = data.get("options")
+    res.options = {str(k): bool(v) for k, v in options.items()
+                   if isinstance(k, str) and isinstance(v, bool)} \
+        if isinstance(options, dict) else {}
+    res.phase = str(data.get("phase") or "上次扫描结果")
+    try:
+        res.scanned = max(0, int(data.get("scanned") or 0))
+    except (TypeError, ValueError):
+        res.scanned = 0
+    try:
+        res.seconds = max(0.0, float(data.get("seconds") or 0.0))
+    except (TypeError, ValueError):
+        res.seconds = 0.0
+    res.stopped = bool(data.get("stopped"))
+    res.video_note = str(data.get("video_note") or "")
+    if isinstance(data.get("errors"), list):
+        res.errors = [str(e) for e in data["errors"]]
+    if isinstance(data.get("hash_map"), dict):
+        res.hash_map = {p: h for p, h in data["hash_map"].items()
+                        if isinstance(p, str) and isinstance(h, str) and h}
+    if isinstance(data.get("meta_map"), dict):
+        for path, meta in data["meta_map"].items():
+            if isinstance(path, str) and isinstance(meta, dict):
+                res.meta_map[path] = {k: meta.get(k)
+                                      for k in ("dur", "w", "h", "fps", "codec")}
+
+    groups = data.get("groups")
+    groups = groups if isinstance(groups, dict) else {}
+    res.meta_groups = [g for g in (_as_meta_group(x)
+                                   for x in (groups.get("meta_groups") or [])) if g]
+    res.content_groups = [g for g in (_as_file_group(x)
+                                      for x in (groups.get("content_groups") or []))
+                          if len(g) >= 2]
+    res.name_groups = [g for g in (_as_file_group(x)
+                                   for x in (groups.get("name_groups") or []))
+                       if len(g) >= 2]
+    res.video_groups = [g for g in (_as_video_group(x)
+                                    for x in (groups.get("video_groups") or [])) if g]
+    res.inode_map = _as_inode_map(groups.get("inode_map"))
+    stats = groups.get("video_stats")
+    res.video_stats = stats if isinstance(stats, dict) else {}
+    return res
+
+
+def result_member_paths(res: "ScanResult") -> set:
+    """结果里所有会被画出来的成员路径（只查这些，不碰整份文件清单）。"""
+    paths: set = set()
+    for g in res.meta_groups:
+        paths.update(_as_path_list(g.get("paths")))
+    for group in res.content_groups:
+        paths.update(p for p, _s, _n in group)
+    for group in res.name_groups:
+        paths.update(p for p, _s, _n in group)
+    for group in res.video_groups:
+        for row in group.get("items") or []:
+            path = row.get("path") if isinstance(row, dict) else None
+            if isinstance(path, str) and path:
+                paths.add(path)
+    return paths
+
+
+def _path_gone(path: str) -> bool:
+    """只有「确定不存在」才算删除：权限/网络盘临时错误不剔成员，免得误伤。"""
+    try:
+        os.stat(path)
+        return False
+    except (FileNotFoundError, NotADirectoryError):
+        return True
+    except OSError:
+        return False
+
+
+def prune_missing_files(res: "ScanResult", gone=_path_gone) -> list[str]:
+    """剔除已不存在的成员，返回被剔除的路径。
+
+    单个文件被删只影响它自己：prune_result 会按剩余成员重算各组
+    （组不足 2 个自然消失），res.scanned 保留上次扫描的总数。
+    prune_result 自身若因形状异常失败，宁可原样显示也不让整份结果读不出来。
+    """
+    if res is None:
+        return []
+    try:
+        members = result_member_paths(res)
+    except Exception:
+        return []            # 结果形状异常时宁可不剔，也不能让「读取」整段失败
+    missing = []
+    for path in members:
+        try:
+            if gone(path):
+                missing.append(path)
+        except Exception:
+            continue
+    if not missing:
+        return []
+    total = res.scanned
+    try:
+        prune_result(res, set(missing))
+    except Exception:
+        return []
+    res.scanned = total
+    return missing
 
 
 def _cache_hit(cache: dict | None, key):
@@ -1036,6 +1552,11 @@ def hash_distances(hashes_a: list, hashes_b: list):
 # --------------------------------------------------------------------------
 FFMPEG_MIN_BYTES = 25 * 1024 * 1024   # 实测拐点：小文件 cv2 seek 只要 17ms，ffmpeg 起进程要 158ms
 FFMPEG_ANY_BYTES = 4 * 1024 * 1024    # 「纯 CPU 顺序解码」模式下更激进地走 ffmpeg
+# 只要批里有这么大的文件，就整批改走 ffmpeg（见 scan_similar_videos 的路由）。
+# 200MB 按常见码率基本对应 30 分钟以上：密集抽帧要取上万帧，cv2 逐帧 seek 会退化到
+# 分钟级，而 ffmpeg 顺序解码与抽帧间隔无关。用它兜住「大合集 + 一堆小片段」这种
+# 中位数失灵的混批。
+LONG_VIDEO_BYTES = 200 * 1024 * 1024
 
 # 界面上的「逐帧解码」选项 → 内部代码（见 wants_gpu / route_bytes_for）
 # 实测（32 核 + RTX 4060 笔记本，4 个 36~488MB 视频整批逐帧扫描）：
@@ -1156,8 +1677,45 @@ def route_bytes_for(mode: str) -> int:
     return FFMPEG_MIN_BYTES
 
 
+def route_pipeline(sizes: list, mode: str) -> tuple[bool, str]:
+    """整批抽帧管线路由：返回 (走 ffmpeg 顺序解码, 不走的原因)。
+
+    中位数 ≥ route_bytes_for(mode) → 走 ffmpeg；否则本批多为小文件，cv2 就地
+    seek 更快（少付每个文件约 150ms 的起进程开销）。
+
+    唯一例外是「大合集 + 一堆小片段」的混批：中位数被小文件拉低，但那个 7 小时
+    合集按 1 秒 1 帧要取 2.5 万帧，cv2 逐帧 seek 就是两万多次 seek、每次重解整个
+    GOP，分钟级起步；ffmpeg 顺序解码的耗时与抽帧间隔无关（fps 滤镜先整片解码
+    再丢帧），所以宁可给小文件多付起进程开销，也不能让长合集走 seek。
+    """
+    sizes = sorted(sizes)
+    if not sizes:
+        return True, ""
+    if sizes[len(sizes) // 2] >= route_bytes_for(mode):
+        return True, ""
+    if sizes[-1] >= LONG_VIDEO_BYTES:
+        return True, ""
+    return False, "本批多为小文件，OpenCV 就地取帧更快"
+
+
+def interval_enlargement_note(entries: dict, dense_interval: float) -> str | None:
+    """抽帧间隔被自动放大时的如实提示；没有视频被放大则返回 None。
+
+    以前静默放大，用户只看到「漏检」却不知道长合集其实是按 12 秒 1 帧取的样——
+    片段帧数少于 3 帧时基本判不出来，必须说出来（见 scan_similar_videos）。
+    """
+    enlarged = [(p, e["interval"]) for p, (_i, e) in entries.items()
+                if (e.get("interval") or 0) > dense_interval * 1.01]
+    if not enlarged:
+        return None
+    worst = max(enlarged, key=lambda x: x[1])
+    return (f"有 {len(enlarged):,} 个视频过长，抽帧间隔被自动放大"
+            f"（最粗 {worst[1]:g} 秒 1 帧：{os.path.basename(worst[0])}）；"
+            f"短于该间隔 3 倍的片段帧数不足，可能漏检")
+
+
 def _via_ffmpeg(cv2, ffexe, path, meta, mode, hash_size, stop,
-                interval, max_frames=2000):
+                interval, max_frames=DENSE_MAX_FRAMES):
     """ffmpeg 顺序解码抽帧 → 密集指纹 entry；失败返回 None（调用方回退 cv2）。
 
     显卡解码失败（无独显/驱动忙/解码器不支持）→ 自动改用 CPU 解码重试一次，
@@ -1525,10 +2083,9 @@ def scan_similar_videos(
     ffexe = find_ffmpeg() if contain else None
     ff_reason = ""
     if ffexe:
-        sizes = sorted(f[1] for f in videos)
-        if sizes[len(sizes) // 2] < route_bytes_for(decode_mode):
+        use_ff, ff_reason = route_pipeline([f[1] for f in videos], decode_mode)
+        if not use_ff:
             ffexe = None
-            ff_reason = "本批多为小文件，OpenCV 就地取帧更快"
     if contain:
         if ffexe:
             gpu_note = {"auto": "自动：HEVC/AV1/VP9 走显卡",
@@ -1551,8 +2108,9 @@ def scan_similar_videos(
 
     cpu = os.cpu_count() or 2
     if contain and ffexe:
-        # ffmpeg 子进程本身是 IDLE 优先级 + 限 2 线程，再开 3 路足够吃满空闲核心；
-        # 开更多只会让切换开销变大，对速度没帮助。
+        # 3 路并发 × 每路最多 8 个解码线程（按核数缩放）≈ 吃满 32 核机器的大部分
+        # 空闲核心；再加路数只会让单个文件分到的核更少、切换开销更大（实测 3 路与
+        # 6 路聚合吞吐相差不足 10%）。子进程全部 IDLE 优先级，不抢前台。
         workers = min(3, cpu)
     else:
         workers = min(4, cpu) if total <= 300 else 2
@@ -1596,6 +2154,11 @@ def scan_similar_videos(
                 break
             if done % 5 == 0 or done == total:
                 emit(f"正在抽帧分析… {done:,}/{total:,}")
+            # 长合集批次动辄一小时以上：每完成 10 个就把已解码的指纹落盘一次
+            # （先做 dict 快照拷贝，避免与并发写缓存的 worker 抢迭代），
+            # 中途被杀/断电也不丢已完成的解码进度，下次扫描直接命中缓存。
+            if done % 10 == 0:
+                save_video_cache(cache_path, dict(cache))
 
     # 已解码的指纹照常写缓存：下次再扫同一批视频不用从头解码
     save_video_cache(cache_path, cache)
@@ -1617,6 +2180,12 @@ def scan_similar_videos(
              + ("…" if len(undecodable) > 1 else ""))
     if len(entries) < 2:
         return []
+    # 抽帧间隔被自动放大时要如实说出来：以前静默放大，用户只看到「漏检」却不知道
+    # 长合集其实是按 12 秒 1 帧取的样。片段帧数少于 3 帧时基本判不出来。
+    if contain:
+        note = interval_enlargement_note(entries, dense_interval)
+        if note:
+            emit(note)
 
     items = sorted(entries.values(), key=lambda x: (x[1]["dur"] or 0, x[0][0]))
     known = [x for x in items if x[1]["dur"]]
@@ -1775,6 +2344,8 @@ def scan_similar_videos(
 # --------------------------------------------------------------------------
 class ScanResult:
     def __init__(self) -> None:
+        self.root = ""                                        # 扫描根目录（结果持久化用）
+        self.options: dict = {}                               # 本次扫描的功能开关（离线摘要用）
         self.files: list[tuple[str, int, str]] = []          # (完整路径, 字节, 文件名)
         self.content_groups: list[list[tuple[str, int, str]]] = []
         self.name_groups: list[list[tuple[str, int, str]]] = []
@@ -1814,6 +2385,8 @@ def snapshot_result(res: "ScanResult") -> "ScanResult":
     列表整体复制一次（元素是不可变的元组/字典引用，够用），字典同理。
     """
     snap = ScanResult()
+    snap.root = res.root
+    snap.options = dict(res.options)
     snap.files = list(res.files)
     snap.content_groups = [list(g) for g in res.content_groups]
     snap.name_groups = [list(g) for g in res.name_groups]
@@ -1974,6 +2547,7 @@ def scan_folder(
     partial=None,
     stop: threading.Event | None = None,
     resume: dict | None = None,
+    save_result: bool = True,
 ) -> ScanResult:
     """遍历文件夹并分组，返回 ScanResult。status 是进度回调，stop 用于中途停止。
 
@@ -1986,6 +2560,13 @@ def scan_folder(
     （暂停期间文件有增删）就整体作废，缓存此时仍然兜底。
     """
     result = ScanResult()
+    result.root = root
+    # 功能开关随结果一起存：离线读上次结果时，摘要不能拿「当前界面上的勾选」来猜
+    result.options = {
+        "need_content": bool(need_content), "need_name": bool(need_name),
+        "need_meta": bool(need_meta), "need_meta_fuzzy": bool(need_meta_fuzzy),
+        "need_similar": bool(need_similar), "video_contain": bool(video_contain),
+    }
     emit = status if status is not None else (lambda _msg: None)
     t0 = time.time()
     # 内容哈希缓存：全文 BLAKE2b 是扫描里最贵的磁盘操作，跨会话/重扫都靠它复用
@@ -2437,6 +3018,11 @@ def scan_folder(
         # 正常跑完：检查点使命完成，删掉——下次启动不再弹「继续上次扫描」。
         # 被停止的扫描保留检查点（阶段边界写的那几份），供下次断点续扫
         clear_checkpoint()
+        # 结果存档：只有正常跑完才覆盖，避免一次中途停止把上一次完整结果顶掉。
+        # 写失败只影响「读取缓存」，扫描结果本身照常返回。
+        # save_result=False 给 --selftest 用：自检不是用户扫描，不该顶掉上次结果。
+        if save_result:
+            save_last_result(result)
     return result
 
 
@@ -2958,6 +3544,8 @@ class App:
         self._tip = None                 # 悬停提示的 Toplevel
         self._tip_node = ""
         self._tip_job = None
+        self._cache_win = None           # 「读取缓存」弹窗（刷新时关旧开新）
+        self._cache_paths: tuple = (None, None)   # 弹窗当前看哪对缓存文件（刷新用）
         self._ellipsize_job = None       # 列宽变化后重算省略的去抖句柄
 
         # 界面偏好：主题模式与密度存 ui_prefs.json，坏了/没有就走默认
@@ -3229,6 +3817,8 @@ class App:
                                      style="Muted.TLabel")
         self.filter_hint.pack(side="left", padx=(8, 0))
         for text, cmd in reversed([("清空缓存", self.clear_cache),
+                                   ("缓存清单", self.show_cache),
+                                   ("读取缓存", self.load_cached_result),
                                    ("复制结果", self.copy_report),
                                    ("导出报告(CSV)", self.export_csv)]):
             ttk.Button(toolbar, text=text, command=cmd).pack(side="right", padx=(0, 5))
@@ -3974,6 +4564,14 @@ class App:
 
     def _summary_parts(self, res: ScanResult) -> list:
         parts = [f"共扫描 {res.scanned:,} 个文件，用时 {res.seconds:.1f} 秒"]
+        # 读上次结果时界面勾选可能已经改过：优先用结果自带的开关，
+        # 否则会把「上次没勾同名」说成「没有发现同名文件」。
+        opts = res.options or {}
+        need_meta = opts.get("need_meta", self.meta_var.get())
+        need_content = opts.get("need_content", self.dup_var.get())
+        need_name = opts.get("need_name", self.name_var.get())
+        need_similar = (opts.get("need_similar", self.similar_var.get())
+                        or opts.get("video_contain", self.dense_var.get()))
         if res.meta_groups:
             n_id = sum(1 for g in res.meta_groups if g["verified"] == "identical")
             n_df = sum(1 for g in res.meta_groups if g["verified"] == "different")
@@ -3986,19 +4584,19 @@ class App:
             parts.append(f"功能一（名字+大小+时长三同）{len(res.meta_groups)} 组"
                          + (f"（含名字近似 {n_apx} 组）" if n_apx else "")
                          + f"（{desc}）")
-        elif self.meta_var.get() and res.phase.startswith("功能一"):
+        elif need_meta and res.phase.startswith("功能一"):
             parts.append(res.phase)
         if res.content_groups:
             dup_files = sum(len(g) for g in res.content_groups)
             parts.append(f"内容重复 {len(res.content_groups)} 组（{dup_files} 个文件）")
             parts.append(f"可清理空间约 {human_size(res.wasted_bytes)}")
-        elif self.dup_var.get():
+        elif need_content:
             parts.append("没有发现内容重复的文件")
         if res.name_groups:
             parts.append(f"同名 {len(res.name_groups)} 组")
-        elif self.name_var.get():
+        elif need_name:
             parts.append("没有发现同名文件")
-        if self.similar_var.get() or self.dense_var.get():
+        if need_similar:
             if res.video_groups:
                 video_count = sum(len(g["items"]) for g in res.video_groups)
                 # 有合集包含组就按实际结果标注，不看勾选状态（partial 快照也可能是老配置跑的）
@@ -4423,8 +5021,14 @@ class App:
         if self.result is not None and (self.worker is None or not self.worker.is_alive()):
             # 关键：删一个文件不可能让剩下文件之间冒出新关系，
             # 所以直接在内存结果里剔除即可，不必重新遍历/抽帧（原来那一下最慢）
+            total = self.result.scanned
             prune_result(self.result, deleted)
+            # scanned 是「上次扫描遍历了多少个」的历史值，删文件不该把它抹成剩余数
+            # （离线读上次结果时尤其明显：file 清单没存，prune 会把它算成 0）
+            self.result.scanned = total
             self.render()
+            # 同步结果存档：下次「读取缓存」不必再对已删文件做一次剔除
+            save_last_result(self.result)
             parts = self._summary_parts(self.result)
             parts.insert(0, f"已删除 {len(deleted)} 个文件（结果已就地更新）")
             self.status_var.set("；".join(parts))
@@ -4444,6 +5048,8 @@ class App:
 
         扫描存档（断点续扫的 scan_checkpoint.json）**不是**缓存，不在这里动——
         它是「未完成扫描」的状态，该走横幅上的「丢弃」，语义不同。
+        上次扫描结果（last_scan_result.json）也不是缓存，同样保留：
+        它回答「上次扫出了什么」，删缓存只影响下次扫描速度。
         """
         paths = [(video_cache_path(), "视频指纹"), (content_cache_path(), "内容哈希")]
         existing: list = []
@@ -4462,7 +5068,8 @@ class App:
                 APP_TITLE,
                 f"删除缓存（视频指纹 + 内容哈希，共 {human_size(total)}）？\n\n"
                 "缓存只用来避免重复抽帧和重复算哈希，删掉不影响任何判定结果，"
-                "只是下次扫描要重新解码、重新校验。"):
+                "只是下次扫描要重新解码、重新校验。\n"
+                "「上次扫描结果」存档不受影响，仍可点「读取缓存」查看。"):
             return
         failed = []
         for path in existing:
@@ -4475,6 +5082,220 @@ class App:
             return
         self.status_var.set(f"已清空缓存（释放 {human_size(total)}），"
                             "下次扫描会重新抽帧、重新校验内容")
+
+    # ---------------- 读取缓存（上次扫描结果） ----------------
+    def load_cached_result(self, path: str | None = None) -> None:
+        """「读取缓存」按钮：把上一次正常完成的扫描结果摊回主表，不重新扫描。
+
+        文件被删/移走不会让整份结果读不出来：存档本身不依赖文件存在，
+        last_result_to_scan 逐组容错，显示前再用 prune_missing_files 剔除
+        已不存在的个别成员，状态栏如实报告跳过了几个。
+        没有结果存档时退回原来的「缓存清单」弹窗（至少能看缓存还在不在）。
+        """
+        if self.worker and self.worker.is_alive():
+            messagebox.showinfo(APP_TITLE,
+                                "扫描正在进行，等它结束或先停止后再读取上次结果。")
+            return
+        self.status_var.set("正在读取上次扫描结果…")
+        self.root.config(cursor="watch")
+        self.root.update_idletasks()
+        try:
+            data = load_last_result(path)
+            res = last_result_to_scan(data) if data else None
+            missing = prune_missing_files(res) if res is not None else []
+        finally:
+            self.root.config(cursor="")
+        if res is None:
+            self._no_cached_result(path)
+            return
+        self.result = res
+        self.filter_var.set("")
+        self.render()
+        parts = self._summary_parts(res)
+        parts.insert(0, "已载入上次扫描结果")
+        bits = []
+        if res.root:
+            bits.append(f"文件夹 {res.root}")
+        if data.get("saved_at"):
+            bits.append(f"保存于 {data['saved_at']}")
+        if missing:
+            bits.append(f"{len(missing)} 个文件已不存在，已从结果中剔除")
+        if bits:
+            parts.append("（" + "；".join(bits) + "）")
+        self.status_var.set("；".join(parts))
+
+    def _no_cached_result(self, path: str | None) -> None:
+        """没有可用的结果存档：说清楚原因，有缓存清单就退回去给它看。"""
+        target = path or last_result_path()
+        if path is not None:
+            messagebox.showinfo(APP_TITLE, "没有可用的上次扫描结果存档。")
+            self.status_var.set("没有可用的上次扫描结果")
+            return
+        if os.path.exists(target):
+            reason = "上次结果存档损坏或版本过旧，已忽略。"
+        else:
+            reason = "还没有保存的上次扫描结果（只有正常跑完的扫描才会保存）。"
+        self.status_var.set("没有可用的上次扫描结果")
+        if os.path.exists(video_cache_path()) or os.path.exists(content_cache_path()):
+            messagebox.showinfo(APP_TITLE, reason +
+                                "\n\n先显示现有缓存清单，看看下次扫描还能复用多少。")
+            self.show_cache()
+        else:
+            messagebox.showinfo(APP_TITLE, reason +
+                                "\n\n扫描一次并正常完成后，这里就能直接看到上次结果。")
+
+    # ---------------- 缓存清单（缓存内容弹窗） ----------------
+    def show_cache(self, video_path: str | None = None,
+                   content_path: str | None = None) -> None:
+        """「缓存清单」按钮：读两个缓存文件，弹窗展示清单。
+
+        与「清空缓存」配对：一个看、一个删。看的是「下次扫描到底能复用什么」——
+        按管线标签分别计数（uni/ff/cv/meta 的指纹互不通用，这是「缓存好像没了」
+        的标准排查入口），并逐条标出文件已变动 / 已删除 / 版本过旧的条目。
+        纯读，不影响任何扫描行为；参数只为测试可注入，界面调用走默认路径。
+        """
+        self.status_var.set("正在读取缓存…")
+        self.root.config(cursor="watch")
+        self.root.update_idletasks()
+        try:
+            inv = cache_inventory(video_path, content_path)
+        finally:
+            self.root.config(cursor="")
+        self._cache_paths = (video_path, content_path)
+        if not (inv["video"]["exists"] or inv["content"]["exists"]):
+            messagebox.showinfo(APP_TITLE, "还没有生成缓存。扫描一次后，这里会列出"
+                                           "视频指纹与内容哈希缓存的内容。")
+            self.status_var.set("还没有生成缓存")
+            return
+        self._cache_dialog(inv)
+        v, c = inv["video"], inv["content"]
+        self.status_var.set(f"缓存已读取：视频指纹 {v['entries']} 条"
+                            f"（可用 {v['usable']}）· 内容哈希 {c['entries']} 条"
+                            f"（可用 {c['usable']}）")
+
+    def _cache_dialog(self, inv: dict) -> None:
+        """缓存内容弹窗：顶部两个缓存各自的摘要，中间逐条清单，底部导出/刷新/关闭。"""
+        t, fnt = self.t, self.fnt
+        old = getattr(self, "_cache_win", None)
+        if old is not None:
+            try:
+                if old.winfo_exists():
+                    old.destroy()      # 刷新 = 关旧开新，免得两窗各唱各调
+            except tk.TclError:
+                pass
+        win = tk.Toplevel(self.root)
+        self._cache_win = win
+        win.title("缓存内容")
+        win.configure(bg=t["window"])
+        win.transient(self.root)
+        win.geometry("1060x640")
+        win.minsize(720, 420)
+
+        box = tk.Frame(win, bg=t["window"])
+        box.pack(fill="both", expand=True, padx=12, pady=10)
+
+        head = tk.Frame(box, bg=t["window"])
+        head.pack(fill="x")
+        tk.Label(head, text="缓存内容", font=fnt["ui_b"], bg=t["window"],
+                 fg=t["text1"]).pack(side="left")
+        tk.Label(head, text="只读展示，不影响任何扫描行为；「有效」= 下次扫描能命中",
+                 font=fnt["sm"], bg=t["window"], fg=t["text3"]).pack(
+                     side="left", padx=(10, 0))
+
+        summary = tk.Frame(box, bg=t["surface"], highlightbackground=t["border"],
+                           highlightthickness=1)
+        summary.pack(fill="x", pady=(8, 10))
+        for info, name in ((inv["video"], "视频指纹缓存"),
+                           (inv["content"], "内容哈希缓存")):
+            if not info["exists"]:
+                text = f"{name}：尚未生成（{info['path']}）"
+            else:
+                text = self._cache_summary_text(info, name)
+            tk.Label(summary, text=text, justify="left", anchor="w", font=fnt["sm"],
+                     bg=t["surface"], fg=t["text1"], padx=10, pady=4,
+                     wraplength=980).pack(fill="x")
+
+        cols = ("kind", "file", "tag", "hashes", "size", "mtime", "status")
+        tree = ttk.Treeview(box, columns=cols, show="headings", height=20)
+        for cid, text, width, anchor in (
+                ("kind", "类型", 132, "w"), ("file", "文件", 400, "w"),
+                ("tag", "管线标签", 132, "w"), ("hashes", "指纹数", 70, "e"),
+                ("size", "大小", 88, "e"), ("mtime", "修改时间", 140, "w"),
+                ("status", "状态", 104, "w")):
+            tree.heading(cid, text=text, anchor=anchor)
+            tree.column(cid, width=width, anchor=anchor, minwidth=48,
+                        stretch=(cid == "file"))
+        tree.tag_configure("warn", foreground=t["warn"])
+        tree.tag_configure("dead", foreground=t["disabled"])
+        vsb = ttk.Scrollbar(box, orient="vertical", command=tree.yview)
+        tree.configure(yscrollcommand=vsb.set)
+        tree.pack(in_=box, side="left", fill="both", expand=True)
+        vsb.pack(side="left", fill="y", padx=(2, 0))
+        self._cache_fill_tree(tree, inv)
+
+        foot = tk.Frame(box, bg=t["window"])
+        foot.pack(fill="x", pady=(8, 0))
+        ttk.Button(foot, text="导出CSV",
+                   command=lambda: self._export_cache_csv(inv)).pack(side="left")
+        ttk.Button(foot, text="刷新", command=self._refresh_cache_dialog).pack(
+            side="left", padx=(6, 0))
+        ttk.Button(foot, text="关闭", command=win.destroy).pack(side="right")
+
+    def _cache_summary_text(self, info: dict, name: str) -> str:
+        """一个缓存文件的摘要文字：占用 / 条目 / 标签分布 / 状态计数。"""
+        parts = [f"{name}：{os.path.basename(info['path'])}",
+                 f"占用 {human_size(info['size'])} · {info['entries']} 条"]
+        if info["hashes"] is not None:
+            parts.append(f"指纹 {info['hashes']} 个")
+        if info["tags"]:
+            tags = " · ".join(f"{tag or '（无标签）'} {n} 条"
+                              for tag, n in sorted(info["tags"].items()))
+            parts.append(f"管线标签：{tags}")
+        order = (CACHE_STATUS_OK, CACHE_STATUS_CHANGED, CACHE_STATUS_DEAD,
+                 CACHE_STATUS_STALE, CACHE_STATUS_PARTIAL, CACHE_STATUS_BADKEY)
+        counts = info["counts"]
+        states = " · ".join(f"{s} {counts[s]}" for s in order if counts.get(s))
+        if states:
+            parts.append(f"状态：{states}")
+        return "　".join(parts)
+
+    def _cache_fill_tree(self, tree, inv: dict) -> None:
+        """把两个缓存的条目灌进表格；视频缓存排在前。状态决定行的颜色。"""
+        tree.delete(*tree.get_children())
+        for info in (inv["video"], inv["content"]):
+            for kind, fpath, tag, n_hash, size, mtime_ns, status in info["rows"]:
+                tag_name = ("dead" if status == CACHE_STATUS_DEAD
+                            else "warn" if status != CACHE_STATUS_OK else "")
+                tree.insert("", "end", values=(
+                    kind, fpath, tag, str(n_hash), human_size(size),
+                    _fmt_cache_mtime(mtime_ns), status), tags=(tag_name,))
+
+    def _refresh_cache_dialog(self) -> None:
+        """弹窗里的「刷新」：重读**同一对**缓存文件后原样重建
+        （扫描刚往缓存里写过新条目，不用关窗重开）。"""
+        video_path, content_path = getattr(self, "_cache_paths", (None, None))
+        self._cache_dialog(cache_inventory(video_path, content_path))
+
+    def _export_cache_csv(self, inv: dict) -> None:
+        path = filedialog.asksaveasfilename(
+            title="保存缓存清单", defaultextension=".csv",
+            initialfile="缓存清单.csv", filetypes=[("CSV 文件", "*.csv")])
+        if not path:
+            return
+        try:
+            with open(path, "w", encoding="utf-8-sig", newline="") as fh:
+                writer = csv.writer(fh)
+                writer.writerow(["缓存", "类型", "文件", "管线标签", "指纹数",
+                                 "文件大小", "修改时间", "状态"])
+                for cname, label in (("video", "视频指纹"), ("content", "内容哈希")):
+                    for kind, fpath, tag, n_hash, size, mtime_ns, status \
+                            in inv[cname]["rows"]:
+                        writer.writerow([label, kind, fpath, tag, n_hash,
+                                         human_size(size), _fmt_cache_mtime(mtime_ns),
+                                         status])
+            self.status_var.set(f"缓存清单已导出：{path}")
+        except OSError as exc:
+            messagebox.showerror(APP_TITLE, f"保存失败：{exc}")
 
     # ---------------- 报告 ----------------
     def report_rows(self):
@@ -4596,7 +5417,7 @@ def selftest(folder: str) -> int:
                       need_name=True, need_meta=True, need_similar=True,
                       need_meta_fuzzy=fuzzy,
                       video_contain=dense, video_dense_interval=2.0,
-                      video_decode_mode=dmode,
+                      video_decode_mode=dmode, save_result=False,
                       status=lambda msg: print("  ·", msg))
     print(f"扫描文件数: {res.scanned}  用时 {res.seconds:.2f}s")
     print(f"功能一·三同组: {len(res.meta_groups)}")
