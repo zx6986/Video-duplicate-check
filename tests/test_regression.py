@@ -1208,11 +1208,19 @@ class MetaFixtureTest(unittest.TestCase):
         res = m.scan_folder(self._two_copies(), include_sub=True, min_size=1,
                             need_content=False, need_name=False,
                             need_meta=True, need_similar=False, partial=snaps.append)
-        self.assertEqual(len(snaps), 1, "功能一完成时应恰好推一次快照")
-        self.assertEqual(len(snaps[0].meta_groups), 1)
-        self.assertEqual(snaps[0].phase, "功能一完成")
+        self.assertEqual(len(snaps), 2, "功能一应先推未校验快照、校验完再推最终快照")
+        early, final = snaps
+        self.assertEqual(len(early.meta_groups), 1)
+        self.assertEqual(early.phase, "功能一：正在校验内容…")
+        self.assertEqual(early.meta_groups[0]["verified"], "unchecked")
+        self.assertTrue(early.meta_groups[0].get("pending"))
+        self.assertEqual(final.phase, "功能一完成")
+        self.assertEqual(final.meta_groups[0]["verified"], "identical")
+        self.assertFalse(final.meta_groups[0].get("pending"))
         # 快照与最终结果里都还在（浅拷贝列表独立，元素共享但都未被清空）
         self.assertEqual(len(res.meta_groups), 1)
+        # 先发的快照是拷贝：之后原地更新 verified 不会把已推的快照改掉
+        self.assertEqual(early.meta_groups[0]["verified"], "unchecked")
 
     def test_different_names_are_not_grouped(self):
         """示例素材：内容相同的两份名字不同 → 三同不抓（交给功能二），也不误报。"""
@@ -1632,6 +1640,181 @@ class CacheDialogTest(unittest.TestCase):
             m.messagebox.showinfo = orig
         self.assertTrue(shown, "没有缓存时应当提示，而不是弹个空窗")
         self.assertIsNone(self.app._cache_win)
+
+
+# ==========================================================================
+# 26. 第一批优化：管线锁定 / u64 向量化等价 / 过短预过滤 / cv 重扫 / 选中保持
+# ==========================================================================
+class PipelineLockTest(unittest.TestCase):
+    """跨管线（cv 与 ff）的指纹不通用：跳过并计入「未能比较」，不再静默比较。"""
+
+    def _scan(self, pipe_a, pipe_b):
+        d = temp_dir()
+        self.addCleanup(rm_rf, d)
+        entries = {"a.mp4": None, "b.mp4": None}
+
+        def fake(cv2, path, frames, **kw):
+            e = make_entry([0, 0, 0, 0])
+            e["pipe"] = pipe_a if path.endswith("a.mp4") else pipe_b
+            return e
+
+        orig = m.probe_video
+        m.probe_video = fake
+        try:
+            stats = {}
+            files = [(os.path.join(d, nm), 4096, nm) for nm in ("a.mp4", "b.mp4")]
+            for p in files:
+                with open(p[0], "wb") as fh:
+                    fh.write(b"x" * 4096)
+            groups = m.scan_similar_videos(files, contain=False,
+                                           cache_path=os.path.join(d, "v.json"),
+                                           stats=stats)
+        finally:
+            m.probe_video = orig
+        return groups, stats
+
+    def test_cross_pipeline_pair_skipped_and_counted(self):
+        groups, stats = self._scan("cv", "ff")
+        self.assertEqual(groups, [], "跨管线的相同哈希不能直接判为同片")
+        self.assertEqual(stats.get("incomparable"), 1)
+
+    def test_same_pipeline_pair_still_found(self):
+        groups, stats = self._scan("cv", "cv")
+        self.assertEqual(len(groups), 1)
+        self.assertNotIn("incomparable", stats)
+
+    def test_missing_pipe_is_comparable(self):
+        """旧缓存条目没有 pipe 字段：不阻断比较（兼容老数据）。"""
+        groups, stats = self._scan(None, "cv")
+        self.assertEqual(len(groups), 1)
+        self.assertNotIn("incomparable", stats)
+
+
+@unittest.skipUnless(m._np is not None, "需要 numpy")
+class U64DistanceEquivalenceTest(unittest.TestCase):
+    """_u64_distances 与 hash_distances 必须逐对一致（重采样、截断、上中位口径）。"""
+
+    def test_matches_hash_distances(self):
+        import random
+        rnd = random.Random(20261226)
+        for na, nb in [(10, 10), (10, 13), (5, 8), (3, 3), (7, 4), (12, 2),
+                       (2, 9), (1, 5), (0, 3)]:
+            for _ in range(5):
+                ha = [f"{rnd.getrandbits(64):016x}" for _ in range(na)]
+                hb = [f"{rnd.getrandbits(64):016x}" for _ in range(nb)]
+                expect = m.hash_distances(ha, hb)
+                got = m._u64_distances(m._u64_array(ha), m._u64_array(hb))
+                self.assertEqual(expect, got.tolist() if got is not None else None,
+                                 f"长度 {na}/{nb} 不一致")
+
+
+class ShortPrefilterTest(unittest.TestCase):
+    """元数据缓存里已知时长短于下限的视频：提交解码前就跳过，不再空解码。"""
+
+    def test_known_short_skipped_before_decode(self):
+        d = temp_dir()
+        self.addCleanup(rm_rf, d)
+        short = os.path.join(d, "short.mp4")
+        long_ = os.path.join(d, "long.mp4")
+        for p in (short, long_):
+            with open(p, "wb") as fh:
+                fh.write(b"x" * 4096)
+        cache_path = os.path.join(d, "v.json")
+        cache = {m.video_cache_key(short, m.cache_tag("meta", 0, 0, 0)):
+                 {"dur": 1.0, "w": 320, "h": 180, "fps": 25.0, "codec": "h264",
+                  "mv": m.META_VERSION}}
+        with open(cache_path, "w", encoding="utf-8") as fh:
+            json.dump(cache, fh)
+
+        seen = []
+
+        def fake(cv2, path, frames, **kw):
+            seen.append(path)
+            return make_entry([0, 0, 0, 0], dur=20.0)
+
+        orig = m.probe_video
+        m.probe_video = fake
+        try:
+            stats = {}
+            files = [(p, 4096, os.path.basename(p)) for p in (short, long_)]
+            m.scan_similar_videos(files, contain=False, min_seconds=3.0,
+                                  cache_path=cache_path, stats=stats)
+        finally:
+            m.probe_video = orig
+        self.assertEqual(seen, [long_], "已知过短视频不应进入解码")
+        self.assertEqual(stats.get("skipped_short"), 1)
+
+
+class RescanModeTest(unittest.TestCase):
+    """「全部用 OpenCV 重扫」：解码模式下拉里有该选项，且路由强制关闭 ffmpeg。"""
+
+    def test_cv_mode_offered_and_disables_ffmpeg(self):
+        codes = [c for _label, c in m.DECODE_MODES]
+        self.assertIn("cv", codes)
+        use_ff, reason = m.route_pipeline([10 ** 9, 10 ** 9], "cv")
+        self.assertFalse(use_ff)
+        self.assertTrue(reason)
+
+    def test_contain_cv_mode_passes_no_ffmpeg(self):
+        d = temp_dir()
+        self.addCleanup(rm_rf, d)
+        files = []
+        for nm in ("a.mp4", "b.mp4"):
+            p = os.path.join(d, nm)
+            with open(p, "wb") as fh:
+                fh.write(b"x" * 4096)
+            files.append((p, 4096, nm))
+        seen_ff = []
+        orig = m.probe_video_dense
+
+        def fake(cv2, path, **kw):
+            seen_ff.append(kw.get("ffexe"))
+            e = make_entry([0, 0, 0, 0], dur=20.0)
+            e["pipe"] = "cv"
+            return e
+
+        m.probe_video_dense = fake
+        try:
+            groups = m.scan_similar_videos(files, contain=True, decode_mode="cv",
+                                           cache_path=os.path.join(d, "v.json"))
+        finally:
+            m.probe_video_dense = orig
+        self.assertEqual(seen_ff, [None, None])
+        self.assertEqual(len(groups), 1)
+
+
+class SelectionPreservedTest(unittest.TestCase):
+    """partial→final 重绘（render 清空重建）后，之前选中的文件行仍保持选中。"""
+
+    def setUp(self):
+        try:
+            self.root = tk.Tk()
+        except tk.TclError as exc:
+            self.skipTest(f"没有可用的显示环境：{exc}")
+        self.root.withdraw()
+        self.app = m.App(self.root)
+        _TK_KEEP.append((self.root, self.app))
+
+    def test_render_keeps_selected_file_paths(self):
+        res = m.ScanResult()
+        names = ["f0.bin", "f1.bin", "f2.bin"]
+        paths = [rf"D:\fake\{nm}" for nm in names]
+        res.content_groups = [list(zip(paths, [100, 200, 300], names))]
+        self.app.result = res
+        self.app.render()
+        leaves = []
+        def walk(node):
+            for c in self.app.tree.get_children(node):
+                if len(self.app.group_meta.get(c, ())) == 3:
+                    leaves.append(c)
+                walk(c)
+        walk("")
+        target = next(n for n in leaves if self.app.group_meta[n][2] == paths[1])
+        self.app.tree.selection_set(target)
+        self.assertEqual(self.app._selected_paths(), [paths[1]])
+        self.app.render()
+        self.assertEqual(self.app._selected_paths(), [paths[1]],
+                         "重绘后选中项应还是同一个文件")
 
 
 if __name__ == "__main__":

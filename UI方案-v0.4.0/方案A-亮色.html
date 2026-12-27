@@ -1,0 +1,328 @@
+<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><style>
+*{box-sizing:border-box}
+html,body{margin:0;padding:0;width:1320px;height:900px;overflow:hidden}
+body{font-family:'Microsoft YaHei UI','Segoe UI',sans-serif;font-size:14px;
+  line-height:1.5;color:var(--t1);background:var(--bg);-webkit-font-smoothing:antialiased}
+:root{
+  --bg:#F4F5F7; --sf:#FFFFFF; --alt:#FAFBFC; --head:#FAFAFA;
+  --bd:#E5E8ED; --bds:#C9D0DA; --dis:#F5F5F5; --btnface:#EFF1F4;
+  --t1:#1F2329; --t2:#4B5563; --t3:#6B7482; --td:#B0B7C3;
+  --pri:#2563EB; --onpri:#FFFFFF;
+  --ok:#15803D; --okbg:#ECFDF5; --info:#1D4ED8; --infobg:#EFF6FF;
+  --warn:#B45309; --warnbg:#FFFBEB; --dan:#DC2626; --danbg:#FEF2F2;
+  --sel:#DBEAFE; --hit:#FEF3C7; --zebra:#FAFBFC;
+}
+body.dark{
+  --bg:#0F1115; --sf:#171A21; --alt:#1C2028; --head:#1C2028;
+  --bd:#2A2F3A; --bds:#6B7482; --dis:#1C2028; --btnface:#242A35;
+  --t1:#E6EAF2; --t2:#A7B0C0; --t3:#8A94A6; --td:#7A8393;
+  --pri:#2563EB; --onpri:#FFFFFF;
+  --ok:#4ADE80; --okbg:#16241C; --info:#7FA9F5; --infobg:#16202E;
+  --warn:#FBBF24; --warnbg:#2A2109; --dan:#F87171; --danbg:#2A1416;
+  --sel:#1E3A5F; --hit:#4A3A0F; --zebra:#1A1E26;
+}
+.num{font-variant-numeric:tabular-nums}
+.win{display:flex;flex-direction:column;width:1320px;height:900px;background:var(--bg)}
+
+/* ---- 窗口标题栏（系统 DWM 绘制，此处仅示意） ---- */
+.titlebar{height:32px;flex:none;display:flex;align-items:center;background:var(--alt);
+  border-bottom:1px solid var(--bd);padding:0 0 0 16px}
+.titlebar .app{font-size:12px;color:var(--t2)}
+.titlebar .ver{font-size:12px;color:var(--t3);margin-left:8px}
+.winbtns{margin-left:auto;display:flex;height:32px}
+.winbtns i{width:44px;display:flex;align-items:center;justify-content:center;
+  font-style:normal;font-size:12px;color:var(--t2)}
+
+/* ---- 页头：H1 + 副标题 + 全局外观（从操作区移出） ---- */
+.pagehead{height:64px;flex:none;display:flex;align-items:center;padding:0 24px;
+  border-bottom:1px solid var(--bd)}
+.pagehead h1{margin:0;font-size:20px;font-weight:600;line-height:1.4;color:var(--t1)}
+.pagehead .sub{margin:2px 0 0;font-size:12px;color:var(--t3)}
+.headright{margin-left:auto;display:flex;align-items:center;gap:8px}
+.field-lab{font-size:12px;color:var(--t3);white-space:nowrap}
+.sel{height:32px;min-width:96px;padding:0 10px;display:inline-flex;align-items:center;
+  justify-content:space-between;gap:12px;background:var(--sf);color:var(--t1);
+  border:1px solid var(--bds);font-size:14px}
+.sel .arw{color:var(--t3);font-size:11px}
+.tag{display:inline-flex;align-items:center;height:22px;padding:0 8px;font-size:12px;
+  border:1px solid var(--bd);color:var(--t3);background:var(--alt)}
+.linkbtn{height:32px;padding:0 4px;border:0;background:transparent;color:var(--pri);
+  font-size:14px;font-family:inherit;cursor:default}
+
+/* ---- 通用按钮层级 ---- */
+.btn{height:32px;padding:0 14px;display:inline-flex;align-items:center;justify-content:center;
+  gap:6px;font-family:inherit;font-size:14px;white-space:nowrap;border:1px solid var(--bds);
+  background:var(--sf);color:var(--t1);cursor:default}
+.btn.pri{background:var(--pri);border-color:var(--pri);color:var(--onpri);font-weight:500}
+.btn.danger{background:var(--sf);border-color:var(--dan);color:var(--dan)}
+.btn.disabled{background:var(--dis);border-color:var(--bds);color:var(--td)}
+.vsep{width:1px;height:20px;background:var(--bd);flex:none}
+
+/* ---- 扫描操作条 ---- */
+.scanbar{height:56px;flex:none;display:flex;align-items:center;gap:8px;padding:0 24px 0}
+.scanbar .lab{font-size:14px;color:var(--t2);white-space:nowrap;margin-right:4px}
+.path{flex:1;height:32px;min-width:0;display:flex;align-items:center;padding:0 10px;
+  background:var(--sf);border:1px solid var(--bds);font-size:14px;color:var(--t1);
+  white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+
+/* ---- 选项卡区 ---- */
+.cards{height:248px;flex:none;display:grid;grid-template-columns:1fr 1.45fr 1.35fr;
+  gap:16px;padding:0 24px}
+.card{background:var(--sf);border:1px solid var(--bd);padding:14px 16px;
+  display:flex;flex-direction:column;min-height:0}
+.card h2{margin:0 0 12px;display:flex;align-items:center;gap:8px;
+  font-size:16px;font-weight:500;color:var(--t1)}
+.card h2::before{content:"";width:3px;height:14px;background:var(--pri);display:block;flex:none}
+.card .more{margin-left:auto;font-size:12px;color:var(--t3);font-weight:400}
+.chk{display:flex;align-items:center;gap:8px;font-size:14px;color:var(--t1);
+  height:26px;flex:none}
+.chk .box{width:16px;height:16px;flex:none;display:flex;align-items:center;
+  justify-content:center;border:1px solid var(--bds);background:var(--sf);
+  font-size:11px;line-height:1;color:transparent}
+.chk.on .box{background:var(--pri);border-color:var(--pri);color:#fff}
+.chk.indent{margin-left:24px}
+.hint{margin:0 0 0 24px;font-size:12px;color:var(--t3);line-height:1.4}
+.rule{height:1px;background:var(--bd);margin:6px 0;flex:none}
+.inline{display:flex;align-items:center;gap:8px;margin-top:8px;font-size:12px;color:var(--t3)}
+.inline .ipt{height:30px;width:72px;display:flex;align-items:center;justify-content:center;
+  border:1px solid var(--bds);background:var(--sf);color:var(--t1);font-size:14px}
+
+/* ---- 参数区：双列栅格，6 个参数全部常驻、可直接调 ---- */
+.pgroup{display:flex;align-items:center;gap:8px;font-size:12px;color:var(--t2);
+  font-weight:500;margin:0 0 4px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.pgroup .gsub{font-weight:400;color:var(--t3);overflow:hidden;text-overflow:ellipsis}
+.pgrid{display:grid;grid-template-columns:1fr 1fr;gap:4px 12px;margin-bottom:2px}
+.pitem{display:flex;align-items:center;gap:6px;height:30px;min-width:0;flex:none}
+.pitem .plab{font-size:12px;color:var(--t2);white-space:nowrap;overflow:hidden;
+  text-overflow:ellipsis;flex:1;min-width:0}
+/* Spinbox：数值区与箭头列分区；实心三角顶到上下边框、中间一条分隔线 */
+.spin{width:76px;height:30px;flex:none;display:flex;align-items:stretch;
+  border:1px solid var(--bds);background:var(--sf);font-size:13px;color:var(--t1)}
+.spin .val{flex:1;min-width:0;display:flex;align-items:center;justify-content:center;
+  font-variant-numeric:tabular-nums}
+.spin .arrows{width:20px;flex:none;display:flex;flex-direction:column;
+  border-left:1px solid var(--bds);background:var(--btnface)}
+.spin .arrows i{flex:1;display:flex;align-items:center;justify-content:center;
+  font-style:normal;min-height:0}
+.spin .arrows i:first-child{border-bottom:1px solid var(--bd)}
+.spin .arrows i::before{content:"";display:block;width:0;height:0;
+  border-left:5px solid transparent;border-right:5px solid transparent}
+.spin .arrows i.up::before{border-bottom:6px solid var(--t2)}
+.spin .arrows i.down::before{border-top:6px solid var(--t2)}
+.combo{width:112px;height:30px;flex:none;display:flex;align-items:stretch;
+  border:1px solid var(--bds);background:var(--sf);font-size:12px;color:var(--t1)}
+.combo .cval{flex:1;min-width:0;display:flex;align-items:center;padding:0 6px;
+  white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.combo .carw{width:20px;flex:none;display:flex;align-items:center;justify-content:center;
+  border-left:1px solid var(--bds);background:var(--btnface)}
+.combo .carw::before{content:"";display:block;width:0;height:0;
+  border-left:5px solid transparent;border-right:5px solid transparent;
+  border-top:6px solid var(--t2)}
+.foot-ok{color:var(--ok);font-size:12px;margin-top:4px;white-space:nowrap;
+  overflow:hidden;text-overflow:ellipsis}
+
+/* ---- KPI 概览区 ---- */
+.kpi{height:104px;flex:none;display:grid;grid-template-columns:1fr 1fr 1.15fr 1.95fr;
+  gap:16px;padding:0 24px 0}
+.kcard{background:var(--sf);border:1px solid var(--bd);padding:12px 16px;
+  display:flex;flex-direction:column;justify-content:center;min-width:0}
+.kcard .kt{font-size:12px;color:var(--t3);display:flex;align-items:center;gap:6px}
+.kcard .kv{font-size:28px;font-weight:600;line-height:1.3;color:var(--t1);margin-top:2px}
+.kcard .kv small{font-size:14px;font-weight:400;color:var(--t2);margin-left:4px}
+.kcard .kn{font-size:12px;color:var(--t3);white-space:nowrap;overflow:hidden;
+  text-overflow:ellipsis;margin-top:2px}
+.dot{width:6px;height:6px;border-radius:50%;background:currentColor;display:inline-block}
+.act{background:var(--sf);border:1px solid var(--bd);padding:10px 16px;
+  display:flex;flex-direction:column;justify-content:center;gap:8px;min-width:0}
+.act .state{font-size:12px;color:var(--t2);white-space:nowrap;overflow:hidden;
+  text-overflow:ellipsis}
+.act .btns{display:flex;justify-content:flex-end;gap:8px}
+
+/* ---- 结果工具条：5 个按钮全部常驻 ---- */
+.resultbar{height:44px;flex:none;display:flex;align-items:center;gap:8px;padding:0 24px}
+.resultbar .search{width:240px;height:32px;display:flex;align-items:center;padding:0 10px;
+  background:var(--sf);border:1px solid var(--bds);font-size:14px;color:var(--t3);
+  white-space:nowrap;overflow:hidden}
+.resultbar .search span{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.resultbar .count{margin-left:4px;font-size:12px;color:var(--t3)}
+.resultbar .right{margin-left:auto;display:flex;align-items:center;gap:6px}
+.resultbar .right .btn{padding:0 10px}
+
+/* ---- 结果表 ---- */
+.tablewrap{flex:1;min-height:0;margin:0 24px;background:var(--sf);
+  border:1px solid var(--bd);display:flex;flex-direction:column}
+.grid{display:grid;grid-template-columns:280px 168px 96px 112px 200px 1fr;
+  align-items:center;min-width:0}
+.thead{height:40px;flex:none;background:var(--head);border-bottom:1px solid var(--bd);
+  font-size:14px;font-weight:500;color:var(--t2)}
+.thead .c{padding:0 12px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.tbody{flex:1;overflow:hidden}
+.row{height:30px;border-bottom:1px solid var(--bd);font-size:14px;color:var(--t1)}
+.row .c{padding:0 12px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;
+  height:30px;display:flex;align-items:center;min-width:0}
+.row .c.r{justify-content:flex-end;font-variant-numeric:tabular-nums}
+.row .c.name{border-left:3px solid transparent;padding-left:9px}
+.row.section{background:var(--head);font-weight:500}
+.row.section .c.name{border-left-color:var(--pri);color:var(--t1)}
+.row.g-ok{background:var(--okbg)}
+.row.g-ok .c.name{border-left-color:var(--ok);font-weight:500}
+.row.g-ok .c.verdict{color:var(--ok);font-weight:500}
+.row.g-info{background:var(--infobg)}
+.row.g-info .c.name{border-left-color:var(--info);font-weight:500}
+.row.g-info .c.verdict{color:var(--info);font-weight:500}
+.row.file{background:var(--sf)}
+.row.file.zebra{background:var(--zebra)}
+.row.file .c.verdict{color:var(--ok)}
+.row.file .c.path{color:var(--t2)}
+.row.sel{background:var(--sel)}
+.row.sel .c.name{border-left-color:var(--pri)}
+.indent1{padding-left:20px !important}
+.indent2{padding-left:36px !important}
+
+/* ---- 状态栏 ---- */
+.statusbar{height:40px;flex:none;display:flex;align-items:center;gap:8px;padding:0 24px;
+  border-top:1px solid var(--bd);font-size:12px;color:var(--t2)}
+.statusbar .st{display:flex;align-items:center;gap:8px;white-space:nowrap;overflow:hidden;
+  text-overflow:ellipsis}
+.statusbar .st b{font-weight:500;color:var(--ok)}
+.statusbar .right{margin-left:auto;display:flex;align-items:center;gap:10px}
+.prog{width:220px;height:6px;background:var(--dis);border:1px solid var(--bd)}
+.prog i{display:block;height:100%;width:100%;background:var(--pri)}
+.pct{font-size:12px;color:var(--t2);width:36px;text-align:right}
+</style></head><body class="">
+<div class="win">
+  <div class="titlebar">
+    <span class="app">视频重复对比工具</span><span class="ver">v0.4.0</span>
+    <div class="winbtns"><i>—</i><i>□</i><i>×</i></div>
+  </div>
+
+  <div class="pagehead">
+    <div>
+      <h1>重复文件查找</h1>
+      <div class="sub">比对视频与文件，标出可安全清理的副本 · 未校验的结论会如实标注</div>
+    </div>
+    <div class="headright">
+      <span class="tag">修订版 · 待审核</span>
+      <span class="field-lab">密度</span><span class="sel">标准<span class="arw">▾</span></span>
+      <span class="field-lab">主题</span><span class="sel">跟随系统<span class="arw">▾</span></span>
+      <button class="linkbtn">? 使用帮助</button>
+    </div>
+  </div>
+
+  <div class="scanbar">
+    <span class="lab">扫描目录</span>
+    <span class="path">D:\AI-Data\dsh工作区\重复文件查找工具\示例-相似视频（可删除）</span>
+    <button class="btn">选择文件夹…</button>
+    <span class="vsep"></span>
+    <button class="btn pri">开始扫描</button>
+    <button class="btn disabled">暂停</button>
+    <button class="btn disabled">停止</button>
+  </div>
+
+  <div class="cards">
+    <div class="card">
+      <h2>扫描范围</h2>
+      <div class="chk on"><span class="box">✓</span><span>内容相同（重复文件，所有类型）</span></div>
+      <div class="chk on"><span class="box">✓</span><span>文件名相同（所有类型）</span></div>
+      <div class="chk on"><span class="box">✓</span><span>包含子文件夹</span></div>
+      <div class="chk on"><span class="box">✓</span><span>忽略空文件</span></div>
+      <div class="chk"><span class="box">✓</span><span>同名比较忽略扩展名</span></div>
+      <div class="inline">最小文件(KB)<span class="ipt num">0</span></div>
+    </div>
+
+    <div class="card">
+      <h2>视频比对<span class="more">功能一 / 功能二</span></h2>
+      <div class="chk on"><span class="box">✓</span><span>功能一：名字+大小+时长 三同（只读容器，秒级先显示）</span></div>
+      <div class="chk indent"><span class="box">✓</span><span>允许名字差一点（前缀相同，如 cumkey / cumkeysfm）</span></div>
+      <div class="hint">仍要求同大小 + 同时长；组内 ≤50MB 自动校验内容，超限标注「未校验」</div>
+      <div class="rule"></div>
+      <div class="chk on"><span class="box">✓</span><span>功能二：视频内容对比（揪出相同视频 / 不同版本）</span></div>
+      <div class="chk indent"><span class="box">✓</span><span>含合集收录（从长合集里揪小视频，较慢）</span></div>
+      <div class="hint">抽帧感知比对，非逐字节相同；相似度与包含位置都写进结果</div>
+    </div>
+
+    <div class="card">
+      <h2>比对参数<span class="more">6 项常驻 · ▲▼ 可直接微调</span></h2>
+      <div class="pgroup">整片比对 <span class="gsub">范围：抽帧 4~48 · 距离 0~32 · 容差 1~50%</span></div>
+      <div class="pgrid">
+        <div class="pitem"><span class="plab" title="抽帧数">抽帧数</span><span class="spin"><span class="val">12</span><span class="arrows"><i class="up"></i><i class="down"></i></span></span></div>
+        <div class="pitem"><span class="plab" title="汉明距离 ≤">汉明距离 ≤</span><span class="spin"><span class="val">10</span><span class="arrows"><i class="up"></i><i class="down"></i></span></span></div>
+        <div class="pitem"><span class="plab" title="时长容差 %">时长容差 %</span><span class="spin"><span class="val">10</span><span class="arrows"><i class="up"></i><i class="down"></i></span></span></div>
+        <div class="pitem"><span class="plab" title="跳过短于(秒)">跳过短于(秒)</span><span class="spin"><span class="val">3</span><span class="arrows"><i class="up"></i><i class="down"></i></span></span></div>
+      </div>
+      <div class="rule"></div>
+      <div class="pgroup">合集收录 <span class="gsub">勾选「含合集收录」后生效</span></div>
+      <div class="pgrid">
+        <div class="pitem"><span class="plab" title="抽帧间隔(秒)">抽帧间隔(秒)</span><span class="spin"><span class="val">2</span><span class="arrows"><i class="up"></i><i class="down"></i></span></span></div>
+        <div class="pitem"><span class="plab">逐帧解码</span><span class="combo"><span class="cval">自动（推荐）</span><span class="carw"></span></span></div>
+      </div>
+      <div class="foot-ok">✓ 已找到 ffmpeg.exe · 自动：中位数 ≥25MB 走顺序解码，重码流交给显卡</div>
+    </div>
+  </div>
+
+  <div class="kpi">
+    <div class="kcard">
+      <div class="kt"><span class="dot"></span>可释放</div>
+      <div class="kv num">1.12<small>MB</small></div>
+      <div class="kn">仅「内容完全相同」组留一份后多出的体积</div>
+    </div>
+    <div class="kcard">
+      <div class="kt"><span class="dot"></span>结果组</div>
+      <div class="kv num">3</div>
+      <div class="kn">四个功能合计的分组总数</div>
+    </div>
+    <div class="kcard">
+      <div class="kt"><span class="dot"></span>待确认组（功能一）</div>
+      <div class="kv num">0</div>
+      <div class="kn">未校验 / 内容不同，需人工判断，不可只留一个</div>
+    </div>
+    <div class="act">
+      <div class="state">已选 1 个文件 · 1.12 MB · Delete 或右侧按钮即作用于这些</div>
+      <div class="btns">
+        <button class="btn">选中可安全删除的副本</button>
+        <button class="btn danger">移入回收站 (1)</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="resultbar">
+    <span class="search"><span>结果内查找（文件名 / 路径）</span></span>
+    <span class="sel" style="min-width:150px">大小降序（大 → 小）<span class="arw">▾</span></span>
+    <span class="count">共 3 组 · 12 个文件</span>
+    <div class="right">
+      <button class="btn">导出报告(CSV)</button>
+      <button class="btn">复制结果</button>
+      <span class="vsep"></span>
+      <button class="btn">读取缓存</button>
+      <button class="btn">缓存清单</button>
+      <button class="btn">清空缓存</button>
+    </div>
+  </div>
+
+  <div class="tablewrap">
+    <div class="thead grid">
+      <div class="c">文件 / 分组</div><div class="c">结论</div>
+      <div class="c r">大小</div><div class="c r">字节数</div>
+      <div class="c">分辨率 · 时长 · 相似度</div><div class="c">完整路径</div>
+    </div>
+    <div class="tbody"><div class="row section grid"><div class="c name">▾ 功能一 · 名字+大小+时长「三同」</div><div class="c verdict">1 组</div><div class="c r">2.24 MB</div><div class="c r">2,348,298</div><div class="c">2 个文件</div><div class="c path">名字近似 1 组；≤50MB 自动校验内容</div></div>
+<div class="row g-ok grid"><div class="c name indent1">▾ 第 1 组 · 2 个文件 · 各 1.12 MB</div><div class="c verdict">✓ 逐字节相同</div><div class="c r">1.12 MB</div><div class="c r">1,174,149</div><div class="c">时长 00:20</div><div class="c path">BLAKE2b 校验通过，每组留一份即可</div></div>
+<div class="row file grid"><div class="c name indent2">旅行日记_1080p.mp4</div><div class="c verdict"></div><div class="c r">1.12 MB</div><div class="c r">1,174,149</div><div class="c">1280×720  00:20</div><div class="c path">D:\…\示例-相似视频\旅行日记_1080p.mp4</div></div>
+<div class="row file sel grid"><div class="c name indent2">旅行日记_1080p_副本.mp4</div><div class="c verdict">✓ 可安全删除</div><div class="c r">1.12 MB</div><div class="c r">1,174,149</div><div class="c">1280×720  00:20</div><div class="c path">D:\…\示例-相似视频\旅行日记_1080p_副本.mp4</div></div>
+<div class="row section grid"><div class="c name">▾ 内容完全相同的重复文件</div><div class="c verdict">1 组</div><div class="c r">2.24 MB</div><div class="c r">2,348,298</div><div class="c">2 个文件</div><div class="c path">BLAKE2b 逐字节校验，每组留一份即可</div></div>
+<div class="row g-ok grid"><div class="c name indent1">▾ 第 1 组 · 2 个文件 · 合计</div><div class="c verdict">✓ 逐字节相同</div><div class="c r">2.24 MB</div><div class="c r">2,348,298</div><div class="c">大的在前</div><div class="c path">逐字节校验通过，可放心只留一个</div></div>
+<div class="row section grid"><div class="c name">▾ 功能二 · 相同视频 / 不同版本</div><div class="c verdict">1 组</div><div class="c r">3.19 MB</div><div class="c r">3,346,301</div><div class="c">4 个文件</div><div class="c path">感知哈希比对，非逐字节相同</div></div>
+<div class="row g-info grid"><div class="c name indent1">▾ 第 1 组 · 4 个视频 · 同内容</div><div class="c verdict">≈ 同内容·不同版本</div><div class="c r">3.19 MB</div><div class="c r">3,346,301</div><div class="c">00:20 · 平均相似度 99.3%</div><div class="c path">感知哈希判定同一内容，只是分辨率 / 码率不同</div></div>
+<div class="row file grid"><div class="c name indent2">旅行日记_1080p.mp4</div><div class="c verdict"></div><div class="c r">1.12 MB</div><div class="c r">1,174,149</div><div class="c">1280×720  00:20  99.3%</div><div class="c path">D:\…\示例-相似视频\旅行日记_1080p.mp4</div></div></div>
+  </div>
+
+  <div class="statusbar">
+    <div class="st"><span class="dot" style="color:var(--ok)"></span>
+      <b>扫描完成</b> · 共扫描 5 个文件，用时 0.3 秒 · 功能一 1 组 · 内容重复 1 组 · 相似视频 1 组
+    </div>
+    <div class="right">
+      <span class="prog"><i></i></span><span class="pct num">100%</span>
+    </div>
+  </div>
+</div>
+</body></html>

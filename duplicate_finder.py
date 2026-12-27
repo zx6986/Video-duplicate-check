@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-视频重复对比工具 v0.2.2
+视频重复对比工具 v0.4.0
 =====================================
 功能（0.2.0 起整合为「两大功能」；实际执行按成本从低到高：功能一 → 内容查重 → 同名分组 → 功能二）：
   1. 通用查重：内容完全相同的重复文件（所有类型，BLAKE2b 逐字节校验）
@@ -57,8 +57,8 @@ import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 from tkinter import font as tkfont
 
-APP_TITLE = "视频重复对比工具 v0.3.1"
-APP_VERSION = "0.3.1"
+APP_TITLE = "视频重复对比工具 v0.4.0"
+APP_VERSION = "0.4.0"
 CHUNK_SIZE = 4 * 1024 * 1024        # 哈希读取块加大到 4MB：大文件少 4 倍系统调用，磁盘更友好
 HEAD_LIMIT = 128 * 1024             # 第一轮只读文件头 128KB 做快速比对
 UNITS = ["B", "KB", "MB", "GB", "TB", "PB"]
@@ -1432,6 +1432,7 @@ def probe_video(cv2, path: str, frame_count: int, cache: dict | None = None,
 
     entry = _cache_hit(cache, key)
     if entry is not None:
+        entry.setdefault("pipe", "cv")         # 旧条目没有管线标记，按键标签补上
         if hits is not None:
             hits.add(key)                      # 如实记录「这次真的复用了缓存」
         return entry                           # 命中当前版本的缓存，直接复用
@@ -1507,7 +1508,7 @@ def probe_video(cv2, path: str, frame_count: int, cache: dict | None = None,
         entry = {
             "dur": round(duration, 3), "w": width, "h": height,
             "fps": round(fps, 2), "hash": [f"{h:016x}" for h in hashes],
-            "v": CACHE_VERSION,
+            "v": CACHE_VERSION, "pipe": "cv",
         }
         if cache is not None and key:
             cache[key] = entry
@@ -1547,6 +1548,22 @@ def hash_distances(hashes_a: list, hashes_b: list):
     return [popcount(int(hashes_a[i], 16) ^ int(hashes_b[i], 16)) for i in range(n)]
 
 
+def _u64_distances(arr_a, arr_b):
+    """hash_distances 的 uint64 数组版：重采样与截断口径完全一致，只是不重新解析十六进制"""
+    na, nb = len(arr_a), len(arr_b)
+    if abs(na - nb) > 2 and na and nb:
+        n = min(na, nb)
+        arr_a = arr_a[[int(i * na / n) for i in range(n)]]
+        arr_b = arr_b[[int(i * nb / n) for i in range(n)]]
+    else:
+        n = min(na, nb)
+        arr_a = arr_a[:n]
+        arr_b = arr_b[:n]
+    if n < 2:
+        return None
+    return _popcounts(arr_a ^ arr_b)
+
+
 # --------------------------------------------------------------------------
 # 密集抽帧（固定间隔）+ 序列包含比对：解决「合集包含了别的视频」
 # --------------------------------------------------------------------------
@@ -1568,12 +1585,14 @@ DECODE_MODES = [
     ("自动（推荐）", "auto"),
     ("全部走显卡解码", "gpu"),
     ("只用 CPU 顺序解码", "cpu"),
+    ("全部用 OpenCV 重扫", "cv"),
 ]
 # 每条一行的长度上限：卡片只有 ~300px 宽，换行会把第三张卡撑得比另两张高出一截
 DECODE_HINTS = {
     "auto": "中位数 ≥25MB 才走 ffmpeg；重码流交给显卡",
     "gpu": "最省 CPU；普通 H264 反而更慢",
     "cpu": "不用显卡，门槛降到 ≥4MB，最短墙钟",
+    "cv": "强制 OpenCV 抽帧；与 ffmpeg 指纹不通用，会重新计算",
 }
 
 
@@ -1688,6 +1707,8 @@ def route_pipeline(sizes: list, mode: str) -> tuple[bool, str]:
     GOP，分钟级起步；ffmpeg 顺序解码的耗时与抽帧间隔无关（fps 滤镜先整片解码
     再丢帧），所以宁可给小文件多付起进程开销，也不能让长合集走 seek。
     """
+    if mode == "cv":
+        return False, "已指定全部用 OpenCV 重扫"
     sizes = sorted(sizes)
     if not sizes:
         return True, ""
@@ -1736,7 +1757,8 @@ def _via_ffmpeg(cv2, ffexe, path, meta, mode, hash_size, stop,
         if len(hashes) >= 2:
             entry = dict(meta)
             entry.update({"hash": hashes, "ts": stamps,
-                          "interval": round(eff, 3), "v": CACHE_VERSION})
+                          "interval": round(eff, 3), "v": CACHE_VERSION,
+                          "pipe": "ff"})
             return entry
     return None
 
@@ -1766,6 +1788,7 @@ def probe_video_dense(cv2, path: str, interval: float = 2.0,
         key = video_cache_key(path, cache_tag("ff", interval, hash_size, max_frames))
         entry = _cache_hit(cache, key)
         if entry is not None:
+            entry.setdefault("pipe", "ff")
             if hits is not None:
                 hits.add(key)
             return entry
@@ -1784,6 +1807,7 @@ def probe_video_dense(cv2, path: str, interval: float = 2.0,
         return None
     entry = _cache_hit(cache, key)
     if entry is not None:
+        entry.setdefault("pipe", "cv")
         if hits is not None:
             hits.add(key)
         return entry
@@ -1845,6 +1869,7 @@ def probe_video_dense(cv2, path: str, interval: float = 2.0,
             "dur": round(duration, 3), "w": width, "h": height,
             "fps": round(fps, 2), "hash": [f"{h:016x}" for h in hashes],
             "ts": stamps, "interval": round(eff_interval, 3), "v": CACHE_VERSION,
+            "pipe": "cv",
         }
         if cache is not None and key:
             cache[key] = entry
@@ -2073,6 +2098,28 @@ def scan_similar_videos(
     cache_path = cache_path or video_cache_path()
     cache = load_video_cache(cache_path)
     stat: dict = stats if stats is not None else {}
+    vtimings = {"decode": 0.0, "decode_cold": 0.0, "decode_warm": 0.0,
+                "compare": 0.0, "cache_write": 0.0}
+    stat["timings"] = vtimings
+
+    # 已知时长不够的（元数据缓存里已有 dur）在提交解码前直接跳过，省掉整段解码；
+    # 这里只看已有的元数据缓存，不为了判断短片去额外打开容器。
+    skipped_short = 0
+    if min_seconds > 0:
+        kept = []
+        for f in videos:
+            mkey = video_cache_key(f[0], cache_tag("meta", 0, 0, 0))
+            meta_entry = _meta_hit(cache, mkey)
+            if meta_entry is not None and meta_entry.get("dur", 0) < min_seconds:
+                skipped_short += 1
+                continue
+            kept.append(f)
+        videos = kept
+    if skipped_short:
+        stat["skipped_short"] = skipped_short
+        emit(f"已跳过 {skipped_short:,} 个短于 {min_seconds:g} 秒的视频（不抽帧）")
+    if not videos:
+        return []
 
     # ffmpeg 只在收录模式参与（整片模式抽 12 帧用 cv2 seek 就够快）。
     # 关键约束：本批视频必须走同一条管线——两条管线取帧位置不同，pHash 不通用，
@@ -2115,14 +2162,37 @@ def scan_similar_videos(
     else:
         workers = min(4, cpu) if total <= 300 else 2
 
+    def save_cache_snapshot():
+        t = time.perf_counter()
+        save_video_cache(cache_path, dict(cache))
+        vtimings["cache_write"] += time.perf_counter() - t
+
+    def cache_hit_now(path) -> bool:
+        if contain:
+            if ffexe:
+                k = video_cache_key(path, cache_tag("ff", dense_interval, HASH_SIZE,
+                                                    DENSE_MAX_FRAMES))
+                if _cache_hit(cache, k) is not None:
+                    return True
+            k = video_cache_key(path, cache_tag("cv", dense_interval, HASH_SIZE,
+                                                DENSE_MAX_FRAMES))
+            return _cache_hit(cache, k) is not None
+        k = video_cache_key(path, cache_tag("uni", frame_count, HASH_SIZE, 0))
+        return _cache_hit(cache, k) is not None
+
     def probe(item):
         # 池线程入口守门：暂停时在这里排队等恢复，不取消未开始的 futures
         gate_wait(stop)
+        warm = cache_hit_now(item[0])
+        t = time.perf_counter()
         if contain:
-            return probe_video_dense(cv2, item[0], interval=dense_interval,
-                                     cache=cache, stop=stop, ffexe=ffexe,
-                                     mode=decode_mode, hits=hits)
-        return probe_video(cv2, item[0], frame_count, cache=cache, stop=stop, hits=hits)
+            entry = probe_video_dense(cv2, item[0], interval=dense_interval,
+                                      cache=cache, stop=stop, ffexe=ffexe,
+                                      mode=decode_mode, hits=hits)
+        else:
+            entry = probe_video(cv2, item[0], frame_count, cache=cache, stop=stop,
+                                hits=hits)
+        return entry, time.perf_counter() - t, warm
 
     aborted = False
     with ThreadPoolExecutor(max_workers=workers,
@@ -2131,11 +2201,18 @@ def scan_similar_videos(
         for fut in as_completed(futures):
             item = futures[fut]
             try:
-                entry = fut.result()
+                entry, dt, warm = fut.result()
             except ScanAborted:
                 entry, aborted = None, True
+                dt, warm = 0.0, False
             except Exception:
                 entry = None
+                dt, warm = 0.0, False
+            vtimings["decode"] += dt
+            if warm:
+                vtimings["decode_warm"] += dt
+            else:
+                vtimings["decode_cold"] += dt
             done += 1
             if entry and len(entry.get("hash", [])) >= 2:
                 if not entry["dur"] or entry["dur"] >= min_seconds:
@@ -2158,10 +2235,10 @@ def scan_similar_videos(
             # （先做 dict 快照拷贝，避免与并发写缓存的 worker 抢迭代），
             # 中途被杀/断电也不丢已完成的解码进度，下次扫描直接命中缓存。
             if done % 10 == 0:
-                save_video_cache(cache_path, dict(cache))
+                save_cache_snapshot()
 
     # 已解码的指纹照常写缓存：下次再扫同一批视频不用从头解码
-    save_video_cache(cache_path, cache)
+    save_cache_snapshot()
     # 「命中缓存」必须按**本次实际用到的键**统计：本批走 ffmpeg 时用的是 ff: 键，
     # 而缓存里可能只有上一轮留下的 cv: 键 —— 按「这个文件可能用到的任一键」统计，
     # 会把「明明重新解码了」报成命中（实测虚拟报过 5/5）。
@@ -2187,6 +2264,7 @@ def scan_similar_videos(
         if note:
             emit(note)
 
+    cmp_t0 = time.perf_counter()
     items = sorted(entries.values(), key=lambda x: (x[1]["dur"] or 0, x[0][0]))
     known = [x for x in items if x[1]["dur"]]
     unknown = [x for x in items if not x[1]["dur"]]
@@ -2215,6 +2293,23 @@ def scan_similar_videos(
         same_pairs.extend((a, b) for b in known)
         same_pairs.extend((a, b) for b in unknown[i + 1:])
 
+    def pipe_of(entry):
+        # 旧缓存条目没有 pipe 字段时按「没有管线信息」处理（不阻断老数据）
+        return entry.get("pipe")
+
+    def comparable(a, b) -> bool:
+        pa, pb = pipe_of(a[1]), pipe_of(b[1])
+        return pa is None or pb is None or pa == pb
+
+    raw_total = len(same_pairs) + len(cont_pairs)
+    same_pairs = [p for p in same_pairs if comparable(*p)]
+    cont_pairs = [p for p in cont_pairs if comparable(*p)]
+    incomparable = raw_total - len(same_pairs) - len(cont_pairs)
+    if incomparable:
+        stat["incomparable"] = incomparable
+        emit(f"有 {incomparable:,} 对候选因解码管线不同未能比较"
+             "（OpenCV 与 ffmpeg 的指纹不通用，可改用「全部用 OpenCV 重扫」）")
+
     emit(f"正在比对 {len(same_pairs) + len(cont_pairs):,} 组候选"
          f"（整片 {len(same_pairs):,}，包含 {len(cont_pairs):,}）…")
     parent = {k: k for k in entries}
@@ -2233,23 +2328,8 @@ def scan_similar_videos(
     scores: dict[tuple, float] = {}          # 整片相似度（距离）
     contains: dict[tuple, dict] = {}         # (short_path, long_path) -> 包含详情
 
-    for i, (a, b) in enumerate(same_pairs, 1):
-        if stopped() or gate_wait(stop):
-            return []
-        pa, pb = a[0][0], b[0][0]
-        dists = hash_distances(a[1]["hash"], b[1]["hash"])
-        if not dists:
-            continue
-        mean = sum(dists) / len(dists)
-        median = sorted(dists)[len(dists) // 2]
-        if mean <= threshold and median <= threshold + 4:
-            scores[(pa, pb)] = mean
-            union(pa, pb)
-        if i % 2000 == 0:
-            emit(f"正在比对… {i:,}/{len(same_pairs) + len(cont_pairs):,}")
-
-    # 一个合集通常要和多个片段比对，把指纹预先转成 uint64 数组缓存起来，
-    # 省掉每个配对都重新解析一遍十六进制字符串的开销（原先是纯浪费的重复劳动）。
+    # 指纹统一预转 uint64 数组：整片比对与包含比对共用同一份解析结果，
+    # 每个文件只解析一次十六进制字符串（原先每配对都重解析）。
     u64_cache: dict = {}
 
     def u64_of(path, entry):
@@ -2261,8 +2341,33 @@ def scan_similar_videos(
             u64_cache[path] = arr
         return arr
 
+    for i, (a, b) in enumerate(same_pairs, 1):
+        if stopped() or gate_wait(stop):
+            vtimings["compare"] = time.perf_counter() - cmp_t0
+            return []
+        pa, pb = a[0][0], b[0][0]
+        if _np is not None:
+            dists = _u64_distances(u64_of(pa, a[1]), u64_of(pb, b[1]))
+            if dists is None:
+                continue
+            total_pairs = len(dists)
+            mean = int(dists.sum()) / total_pairs
+            median = int(_np.partition(dists, total_pairs // 2)[total_pairs // 2])
+        else:
+            dists = hash_distances(a[1]["hash"], b[1]["hash"])
+            if not dists:
+                continue
+            mean = sum(dists) / len(dists)
+            median = sorted(dists)[len(dists) // 2]
+        if mean <= threshold and median <= threshold + 4:
+            scores[(pa, pb)] = mean
+            union(pa, pb)
+        if i % 2000 == 0:
+            emit(f"正在比对… {i:,}/{len(same_pairs) + len(cont_pairs):,}")
+
     for j, (short, long) in enumerate(cont_pairs, 1):
         if stopped() or gate_wait(stop):
+            vtimings["compare"] = time.perf_counter() - cmp_t0
             return []
         ps, pl = short[0][0], long[0][0]
         hit = find_containment(short[1], long[1], threshold,
@@ -2273,6 +2378,8 @@ def scan_similar_videos(
             union(ps, pl)
         if j % 200 == 0:
             emit(f"正在比对包含… {j:,}/{len(cont_pairs):,}")
+
+    vtimings["compare"] = time.perf_counter() - cmp_t0
 
     groups: dict[str, list[str]] = defaultdict(list)
     for path in entries:
@@ -2353,6 +2460,7 @@ class ScanResult:
         self.video_groups: list[dict] = []                    # 相似视频分组
         self.video_note = ""                                  # 相似视频相关的提示/错误
         self.video_stats: dict = {}                           # 抽帧实况（命中缓存数、无法解码的文件）
+        self.timings: dict = {}                               # 分段计时（秒）：哪一步最慢一眼可见
         self.hash_map: dict[str, str] = {}                    # 路径 -> 内容哈希
         self.inode_map: dict[str, tuple] = {}                 # 硬链接文件 -> (st_dev, st_ino)
         self.meta_map: dict[str, dict] = {}                   # 路径 -> 视频容器元信息（功能一）
@@ -2394,6 +2502,7 @@ def snapshot_result(res: "ScanResult") -> "ScanResult":
     snap.video_groups = [dict(g) for g in res.video_groups]
     snap.video_note = res.video_note
     snap.video_stats = dict(res.video_stats)
+    snap.timings = dict(res.timings)
     snap.hash_map = dict(res.hash_map)
     snap.inode_map = dict(res.inode_map)
     snap.meta_map = dict(res.meta_map)
@@ -2569,6 +2678,11 @@ def scan_folder(
     }
     emit = status if status is not None else (lambda _msg: None)
     t0 = time.time()
+    timings = result.timings
+
+    def add_time(key: str, start: float) -> None:
+        timings[key] = timings.get(key, 0.0) + (time.perf_counter() - start)
+
     # 内容哈希缓存：全文 BLAKE2b 是扫描里最贵的磁盘操作，跨会话/重扫都靠它复用
     ccache_path = content_cache_path()
     ccache = load_content_cache(ccache_path)
@@ -2580,12 +2694,15 @@ def scan_folder(
         """统一收尾：标记已停止 + 落盘内容哈希缓存后返回。
         缓存落盘放在这里而不是各 return 点重复写，漏一处就会丢一整段的哈希。"""
         result.stopped = True
+        t = time.perf_counter()
         save_content_cache(ccache_path, ccache)
+        add_time("cache_write", t)
         return result
 
     def write_ckpt(done: list) -> None:
         """阶段边界落检查点：参数 + 已完成阶段 + 分组 + 清单摘要。
         分组只含命中的组（小对象）；指纹与哈希在另外两个缓存里，不重复存。"""
+        t = time.perf_counter()
         save_checkpoint({
             "args": dict(root=root, include_sub=include_sub, min_size=min_size,
                          ignore_ext=ignore_ext, need_content=need_content,
@@ -2602,11 +2719,13 @@ def scan_folder(
             "groups": groups_to_checkpoint(result),
             "elapsed": time.time() - t0,
         })
+        add_time("cache_write", t)
 
     # ---------- 第一步：遍历目录，收集文件 ----------
     # 用 os.scandir 而不是 os.walk + os.stat：目录项的类型和大小在枚举时
     # 就一并返回，每个文件少一次系统调用，遍历大量文件时磁盘压力明显更小。
     emit("正在遍历文件夹…")
+    t_walk = time.perf_counter()
     dirs = 0
     seen = 0
     stack = [root]
@@ -2670,6 +2789,7 @@ def scan_folder(
         if dirs % 10 == 0:
             emit(f"正在遍历文件夹… 已找到 {len(result.files):,} 个文件")
     result.scanned = len(result.files)
+    add_time("walk", t_walk)
 
     # ---------- 断点续扫：校验存档，决定哪些阶段可以跳过 ----------
     skip: set = set()
@@ -2716,6 +2836,7 @@ def scan_folder(
             result.phase = "功能一：未检测到 OpenCV，读不出时长"
         else:
             emit(f"功能一：正在读取 {len(videos):,} 个视频的容器信息（时长/分辨率，不解码画面）…")
+            t_meta = time.perf_counter()
             cache_path = video_cache_path()
             mcache = load_video_cache(cache_path)
             m_hits: set[str] = set()
@@ -2749,7 +2870,10 @@ def scan_folder(
                         break
                     if done % 50 == 0 or done == len(videos):
                         emit(f"功能一：读取容器信息… {done:,}/{len(videos):,}")
+            add_time("meta_read", t_meta)
+            t = time.perf_counter()
             save_video_cache(cache_path, mcache)
+            add_time("cache_write", t)
             if aborted:
                 result.stopped = True
             else:
@@ -2787,15 +2911,27 @@ def scan_folder(
                             approx_groups.append({"name": os.path.basename(paths[0]),
                                                   "size": size, "dur": float(dur),
                                                   "paths": paths, "verified": "unchecked",
+                                                  "pending": True,
                                                   "approx": prefix})
 
                 # 精确三同组 + 名字近似组（勾选了才有）一起走同一套内容校验
                 pending_groups = [
                     {"name": os.path.basename(min(paths)), "size": size, "dur": float(dur),
-                     "paths": sorted(paths), "verified": "unchecked"}
+                     "paths": sorted(paths), "verified": "unchecked", "pending": True}
                     for (nk, size, dur), paths in by_key.items() if len(paths) >= 2
                 ]
                 pending_groups.extend(approx_groups)
+                # 先把「三同候选」整批亮出来（内容校验还没做，标为未校验），
+                # 大目录校验成千个文件时用户不用干等；校验完原地改写 verified。
+                result.meta_groups = pending_groups
+                result.meta_groups.sort(key=lambda g: (-g["size"], g["paths"][0]))
+                if pending_groups:
+                    result.phase = "功能一：正在校验内容…"
+                    emit(f"功能一：已找到 {len(pending_groups)} 组三同候选，正在校验内容…")
+                    if partial is not None:
+                        result.seconds = time.time() - t0
+                        partial(snapshot_result(result))
+                t_verify = time.perf_counter()
                 for group in pending_groups:
                     if stopped() or gate_wait(stop):
                         result.stopped = True
@@ -2821,7 +2957,8 @@ def scan_folder(
                         if not failed and not result.stopped and digests:
                             group["verified"] = ("identical" if len(digests) == 1
                                                  else "different")
-                    result.meta_groups.append(group)
+                    group["pending"] = False
+                add_time("meta_verify", t_verify)
                 result.meta_groups.sort(key=lambda g: (-g["size"], g["paths"][0]))
                 if result.stopped:
                     result.phase = "功能一：已手动停止，结果不完整"
@@ -2848,6 +2985,7 @@ def scan_folder(
     if "content" in skip:
         pass                       # 分组已来自存档（inode_map 一并装载）
     elif need_content and not stopped():
+        t_content = time.perf_counter()
         size_count = Counter(sz for _, sz, _ in result.files)
         candidates = [f for f in result.files if size_count[f[1]] > 1]  # 只有大小相同的才可能重复
         if candidates:
@@ -2926,6 +3064,7 @@ def scan_folder(
             for (size, head), paths in head_groups.items():
                 if len(paths) == 1 and size <= HEAD_LIMIT:
                     result.hash_map[paths[0]] = head
+        add_time("content", t_content)
         if "content" not in done_phases:
             done_phases.append("content")
         write_ckpt(done_phases)
@@ -2934,6 +3073,7 @@ def scan_folder(
     if "name" in skip:
         pass                       # 分组已来自存档
     elif need_name and not stopped():
+        t_name = time.perf_counter()
         emit("正在按文件名分组…")
         by_name: dict[str, list[tuple[str, int, str]]] = defaultdict(list)
         for item in result.files:
@@ -2963,6 +3103,7 @@ def scan_folder(
                     result.errors.append(f"{path}: {exc}")
                 if i % 50 == 0:
                     emit(f"正在校验同名文件的内容… {i:,}/{len(todo):,}")
+        add_time("name", t_name)
         if "name" not in done_phases:
             done_phases.append("name")
         write_ckpt(done_phases)
@@ -2973,6 +3114,7 @@ def scan_folder(
     if "similar" in skip:
         result.phase = "功能二完成（沿用存档）"
     elif need_similar and not stopped():
+        t_video = time.perf_counter()
         result.phase = "功能二：抽帧比对中…"
         try:
             has_video = any(os.path.splitext(f[2])[1].lower() in VIDEO_EXTS and f[1] >= 1024
@@ -3006,6 +3148,7 @@ def scan_folder(
             result.video_note = str(exc)
         except Exception as exc:
             result.video_note = f"相似视频检测失败：{type(exc).__name__}: {exc}"
+        add_time("video", t_video)
 
     result.seconds = time.time() - t0
     # 收尾：没有设置过阶段（只跑通用查重的老路径）、或阶段停在功能二进行中的，
@@ -3013,7 +3156,9 @@ def scan_folder(
     if not result.stopped and (not result.phase
                                or result.phase.startswith("功能二：抽帧")):
         result.phase = "扫描完成"
+    t = time.perf_counter()
     save_content_cache(ccache_path, ccache)
+    add_time("cache_write", t)
     if not result.stopped:
         # 正常跑完：检查点使命完成，删掉——下次启动不再弹「继续上次扫描」。
         # 被停止的扫描保留检查点（阶段边界写的那几份），供下次断点续扫
@@ -3113,6 +3258,10 @@ V_PERCEPTUAL = "≈ 同内容·不同版本"      # 功能二：感知同一内�
 V_CONTAIN = "⊂ 合集收录"
 V_CONTAINER = "⊃ 合集"
 V_PART = "⊂ 被收录"
+
+# 组行 tag → 行首 3px 色条的图片键（见 ensure_bar_images）
+BAR_BY_TAG = {"section": "section", "v_ok": "ok", "v_warn": "warn",
+              "v_info": "info", "v_plain": "plain"}
 
 COLUMN_DEFS = {
     "verdict": ("结论", "w"), "size": ("大小", "e"), "bytes": ("字节数", "e"),
@@ -3221,8 +3370,9 @@ def build_fonts(root) -> dict:
         "ui": pick(ui, 10), "ui_b": pick(ui, 10, "bold"),
         "sm": pick(ui, 9), "sm_b": pick(ui, 9, "bold"),
         "head": pick(ui, 9, "bold"), "sec": pick(ui, 11, "bold"),
+        "h1": pick(ui, 15, "bold"), "sub": pick(ui, 9),
         "mono": pick(mono, 9), "mono_b": pick(mono, 9, "bold"),
-        "stat": pick(mono, 13, "bold"),
+        "stat": pick(mono, 17, "bold"),
     }
 
 
@@ -3286,6 +3436,26 @@ def ensure_check_element(style, root, t: dict, size: int = 16, gap: int = 8) -> 
     paint_check_images(imgs, t, size, gap)
 
 
+def ensure_bar_images(root, t: dict) -> dict:
+    """v0.4.0：组行 / 分区行左侧 3px 语义色条。
+
+    Treeview 不能逐单元格着色，但行首 image 是合法的：用一张 6×16 的透明图，
+    只在左 3px 上色。文字不动、tag 不动、测试钩子一个不碰。
+    图片跟勾选框一样挂在 root 上，换主题时原地重画（不能换对象，否则旧行会拿到死图）。
+    """
+    imgs = getattr(root, "_uix_bars", None)
+    if imgs is None:
+        imgs = {k: tk.PhotoImage(master=root, width=6, height=16)
+                for k in ("section", "ok", "warn", "info", "plain")}
+        root._uix_bars = imgs
+    colors = {"section": t["accent"], "ok": t["ok"], "warn": t["warn"],
+              "info": t["info"], "plain": t["border"]}
+    for key, img in imgs.items():
+        img.blank()
+        img.put(colors[key], to=(0, 0, 3, 16))
+    return imgs
+
+
 def _flat_layouts(style) -> None:
     """重排 element 链，去掉 clam 默认的 3D 凹凸层（border / 双 arrow）。
     配色靠 lightcolor/darkcolor/bordercolor 三色同值来压平成 1px 描边。"""
@@ -3340,6 +3510,12 @@ def apply_theme(style, root, t: dict, fnt: dict, rowheight: int) -> None:
     style.configure("Ok.TLabel", background=fill, foreground=t["ok"], font=fnt["sm"])
     style.configure("Head.TLabel", background=fill, foreground=t["text1"], font=fnt["ui_b"])
     style.configure("Pct.TLabel", background=fill, foreground=t["text2"], font=fnt["mono_b"])
+    # v0.4.0：选项卡标题（层级只靠字重，Tk 没有圆角与阴影）。
+    # 页头 H1 / 副标题用经典 tk.Label 并在 _repaint 里显式刷色，避免换主题残留亮底。
+    style.configure("Card.TLabelframe", background=fill, bordercolor=t["border"],
+                    lightcolor=t["border"], darkcolor=t["border"], borderwidth=1)
+    style.configure("Card.TLabelframe.Label", background=fill, foreground=t["text1"],
+                    font=fnt["sec"])
 
     # —— 按钮三层：主（accent 实底）/ 次（描边）/ 危险（红实底）——
     style.configure("TButton", font=fnt["ui"], padding=(12, 5), borderwidth=1,
@@ -3367,6 +3543,26 @@ def apply_theme(style, root, t: dict, fnt: dict, rowheight: int) -> None:
 
     solid("Accent", t["accent"], t["accent_hover"])
     solid("Danger", t["danger"], t["danger"])
+    # v0.4.0：破坏性动作降为「红描边 + 红字」，页面唯一的高饱和填充留给主按钮
+    style.configure("DangerOutline.TButton", font=fnt["ui_b"], padding=(14, 5),
+                    background=t["surface"], foreground=t["danger"],
+                    bordercolor=t["danger"], lightcolor=t["danger"], darkcolor=t["danger"],
+                    borderwidth=1)
+    style.map("DangerOutline.TButton",
+              background=[("disabled", t["surface_alt"]), ("active", t["danger_bg"]),
+                          ("pressed", t["danger_bg"])],
+              foreground=[("disabled", t["disabled"])],
+              bordercolor=[("disabled", t["border"])],
+              lightcolor=[("disabled", t["border"])],
+              darkcolor=[("disabled", t["border"])])
+    # 工具条 5 个按钮要全部常驻且不把窗口撑破：小一号的字与内距，层级仍是次按钮
+    style.configure("Tool.TButton", font=fnt["sm"], padding=(8, 4),
+                    background=t["surface"], foreground=t["text1"],
+                    bordercolor=edge, lightcolor=edge, darkcolor=edge)
+    style.map("Tool.TButton",
+              background=[("disabled", t["surface_alt"]), ("pressed", t["sel_bg"]),
+                          ("active", t["surface_alt"])],
+              foreground=[("disabled", t["disabled"])])
     style.configure("Ghost.TButton", background=fill, foreground=t["text2"],
                     bordercolor=fill, lightcolor=fill, darkcolor=fill, borderwidth=0)
     style.map("Ghost.TButton", background=[("active", t["surface_alt"]), ("pressed", t["sel_bg"])],
@@ -3410,7 +3606,7 @@ def apply_theme(style, root, t: dict, fnt: dict, rowheight: int) -> None:
               darkcolor=[("focus", t["accent"])], fieldbackground=[("disabled", t["surface_alt"])],
               foreground=[("disabled", t["disabled"])])
 
-    style.configure("TCombobox", font=fnt["ui"], padding=(6, 4), arrowsize=14,
+    style.configure("TCombobox", font=fnt["ui"], padding=(6, 4), arrowsize=16,
                     fieldbackground=t["field"], background=t["field"], foreground=t["text1"],
                     arrowcolor=t["text2"], bordercolor=edge, lightcolor=edge, darkcolor=edge)
     style.map("TCombobox",
@@ -3451,7 +3647,7 @@ def apply_theme(style, root, t: dict, fnt: dict, rowheight: int) -> None:
     style.map("Treeview",
               background=[("selected", t["sel_bg"])],
               foreground=[("selected", t["sel_text"])])
-    style.configure("Treeview.Heading", font=fnt["head"], padding=(6, 5), borderwidth=1,
+    style.configure("Treeview.Heading", font=fnt["head"], padding=(8, 8), borderwidth=1,
                     relief="flat", background=t["surface_alt"], foreground=t["text2"],
                     bordercolor=t["border_strong"], lightcolor=t["border_strong"],
                     darkcolor=t["border_strong"])
@@ -3526,8 +3722,8 @@ class App:
     def __init__(self, master: tk.Tk | None = None) -> None:
         self.root = master or tk.Tk()
         self.root.title(APP_TITLE)
-        self.root.geometry("1320x880")
-        self.root.minsize(980, 640)
+        self.root.geometry("1320x990")   # v0.4.0：页头 + KPI 概览卡各占一行
+        self.root.minsize(980, 720)
 
         self.queue: queue.Queue = queue.Queue()
         self.gate = ScanGate()          # 停止 + 暂停的统一闸门（duck-type 兼容 Event）
@@ -3537,6 +3733,7 @@ class App:
         self.lazy_note = ""                                # 结果集折叠时的提示（拼进摘要）
         self.group_meta: dict[str, tuple[str, int]] = {}   # tree item -> (类型, 组号)
         self._lazy_nodes: dict = {}      # tree item -> 「插入该组文件行」的函数
+        self._lazy_paths: dict = {}      # tree item -> 该组路径集合（重绘后恢复选中用）
         self._full_path: dict = {}       # tree item -> 未省略的完整路径（只显示时裁）
         self._group_safe: dict = {}      # 组节点 -> 该组「可安全删除」的副本路径
         self._note: dict = {}            # 行节点 -> 补充说明（悬停提示用，如合集收录位置）
@@ -3623,37 +3820,59 @@ class App:
 
         # 卡片分区靠 Labelframe 的描边与标题；卡片内部与窗口同色，
         # 这样里面的 Label/Checkbutton 不必逐个指定 background 也不会花屏。
-        style.configure("TLabelframe", padding=(10, 6))
+        style.configure("TLabelframe", padding=(14, 10))
 
+        # v0.4.0：页面左右安全边距 24px = wrap(16) + 各区(8)，统一 8px 栅格
         wrap = ttk.Frame(self.root)
-        wrap.pack(fill="both", expand=True, padx=8, pady=(8, 0))
+        wrap.pack(fill="both", expand=True, padx=16, pady=(0, 0))
 
-        # ===== 顶部：左边扫描动作，右边全局外观，中间一条竖分隔线隔开 =====
-        top = ttk.Frame(wrap)
-        top.pack(fill="x", padx=8, pady=(4, 10))
-        # side="right" 先 pack 的靠最右：视觉顺序是 分隔线 · 密度 · 主题
-        self.theme_box = ttk.Combobox(top, textvariable=self.theme_var, width=10,
-                                      state="readonly", values=[x for x, _ in THEME_MODES])
-        self.theme_box.pack(side="right", padx=(0, 2))
-        self.theme_box.bind("<<ComboboxSelected>>", self._on_theme_mode)
-        ttk.Label(top, text="主题", style="Muted.TLabel").pack(side="right", padx=(0, 5))
-        self.density_box = ttk.Combobox(top, textvariable=self.density_var, width=6,
+        # ===== 页头：H1 + 副标题 + 全局外观（与扫描动作彻底分离） =====
+        head = ttk.Frame(wrap)
+        head.pack(fill="x", padx=8, pady=(10, 8))
+        hleft = ttk.Frame(head)
+        hleft.pack(side="left")
+        self.head_title = tk.Label(hleft, text="重复文件查找", font=self.fnt["h1"],
+                                   bg=self.t["window"], fg=self.t["text1"], anchor="w")
+        self.head_title.pack(fill="x")
+        self.head_sub = tk.Label(
+            hleft,
+            text="比对视频与文件，标出可安全清理的副本 · 未校验的结论会如实标注",
+            font=self.fnt["sub"], bg=self.t["window"], fg=self.t["text3"], anchor="w")
+        self.head_sub.pack(fill="x", pady=(2, 0))
+        # 右侧用一个 side=left 的子 Frame，保证「密度 · 主题 · 帮助」顺序可控
+        hright = ttk.Frame(head)
+        hright.pack(side="right")
+        ttk.Label(hright, text="密度", style="Muted.TLabel").pack(side="left", padx=(0, 5))
+        self.density_box = ttk.Combobox(hright, textvariable=self.density_var, width=6,
                                         state="readonly", values=[x for x, _ in DENSITY])
-        self.density_box.pack(side="right", padx=(0, 2))
+        self.density_box.pack(side="left", padx=(0, 12))
         self.density_box.bind("<<ComboboxSelected>>", self._on_density)
-        ttk.Label(top, text="密度", style="Muted.TLabel").pack(side="right", padx=(10, 5))
-        ttk.Separator(top, orient="vertical").pack(side="right", fill="y", padx=(0, 14))
-        ttk.Label(top, text="文件夹", style="Muted.TLabel").pack(side="left", padx=(0, 6))
+        ttk.Label(hright, text="主题", style="Muted.TLabel").pack(side="left", padx=(0, 5))
+        self.theme_box = ttk.Combobox(hright, textvariable=self.theme_var, width=10,
+                                      state="readonly", values=[x for x, _ in THEME_MODES])
+        self.theme_box.pack(side="left", padx=(0, 12))
+        self.theme_box.bind("<<ComboboxSelected>>", self._on_theme_mode)
+        ttk.Separator(hright, orient="vertical").pack(side="left", fill="y", padx=(0, 8))
+        ttk.Button(hright, text="? 使用帮助", style="Ghost.TButton",
+                   command=self._show_help).pack(side="left")
+        ttk.Separator(wrap, orient="horizontal").pack(fill="x", padx=8)
+
+        # ===== 扫描操作条：只放扫描动作，路径框吃掉全部剩余宽度 =====
+        top = ttk.Frame(wrap)
+        top.pack(fill="x", padx=8, pady=(8, 6))
+        ttk.Label(top, text="扫描目录", style="Muted.TLabel").pack(side="left", padx=(0, 8))
         entry = ttk.Entry(top, textvariable=self.folder_var, font=base)
         entry.pack(side="left", fill="x", expand=True, padx=(0, 10))
         ttk.Button(top, text="选择文件夹…", command=self.choose_folder).pack(side="left", padx=(0, 6))
+        ttk.Separator(top, orient="vertical").pack(side="left", fill="y", padx=(0, 12))
         self.btn_start = ttk.Button(top, text="开始扫描", command=self.start_scan,
                                     style="Accent.TButton")
         self.btn_start.pack(side="left", padx=(0, 6))
+        self.btn_pause = ttk.Button(top, text="暂停", command=self.toggle_pause,
+                                    state="disabled")
+        self.btn_pause.pack(side="left", padx=(0, 6))
         self.btn_stop = ttk.Button(top, text="停止", command=self.stop_scan, state="disabled")
         self.btn_stop.pack(side="left")
-        self.btn_pause = ttk.Button(top, text="暂停", command=self.toggle_pause, state="disabled")
-        self.btn_pause.pack(side="left", padx=(6, 0))
 
         # ===== 断点续扫横幅：启动时检测到未完成扫描才显示（默认不 pack） =====
         self.resume_bar = ttk.Frame(wrap)
@@ -3667,13 +3886,13 @@ class App:
         # ===== 选项区：三个功能块各一张卡片，横向排布 =====
         opts = ttk.Frame(wrap)
         self.opts_frame = opts
-        opts.pack(fill="x", padx=8, pady=(0, 6))
+        opts.pack(fill="x", padx=8, pady=(0, 10))
         opts.columnconfigure(1, weight=1)
         opts.columnconfigure(2, weight=2)
 
         # —— 卡片 1：扫描范围 ——
-        scope = ttk.LabelFrame(opts, text="扫描范围")
-        scope.grid(row=0, column=0, sticky="n", padx=(0, 8), pady=0)
+        scope = ttk.LabelFrame(opts, text="扫描范围", style="Card.TLabelframe")
+        scope.grid(row=0, column=0, sticky="n", padx=(0, 16), pady=0)
         self.dup_chk = ttk.Checkbutton(scope, text="内容相同（重复文件，所有类型）",
                                        variable=self.dup_var)
         self.dup_chk.grid(row=0, column=0, sticky="w", padx=8, pady=(4, 1))
@@ -3692,8 +3911,8 @@ class App:
         ttk.Entry(mkf, textvariable=self.min_kb_var, width=8, justify="center").pack(side="left")
 
         # —— 卡片 2：功能一 + 功能二 开关 ——
-        feats = ttk.LabelFrame(opts, text="视频比对")
-        feats.grid(row=0, column=1, sticky="new", padx=(0, 8))
+        feats = ttk.LabelFrame(opts, text="视频比对", style="Card.TLabelframe")
+        feats.grid(row=0, column=1, sticky="new", padx=(0, 16))
         self.meta_chk = ttk.Checkbutton(
             feats, variable=self.meta_var,
             text="功能一：名字+大小+时长 三同（只读容器，秒级先显示）",
@@ -3719,109 +3938,155 @@ class App:
         )
         self.dense_chk.grid(row=5, column=0, sticky="w", padx=(28, 8), pady=1)
 
-        # —— 卡片 3：功能二参数 ——
-        params = ttk.LabelFrame(opts, text="比对参数（功能二）")
+        # —— 卡片 3：比对参数。6 项全部常驻、分两组双列，不折叠不隐藏 ——
+        params = ttk.LabelFrame(opts, text="比对参数（功能二）", style="Card.TLabelframe")
         params.grid(row=0, column=2, sticky="new")
-        grid = ttk.Frame(params)
-        grid.grid(row=0, column=0, sticky="w", padx=8, pady=4)
-        labels = (
-            ("抽帧数（4~48）", self.frames_var, 4, 48),
-            ("平均汉明距离 ≤（0~32）", self.dist_var, 0, 32),
+        ttk.Label(params,
+                  text="整片比对　范围：抽帧 4~48 · 距离 0~32 · 容差 1~50%",
+                  style="Muted.TLabel").grid(row=0, column=0, sticky="w",
+                                            padx=8, pady=(2, 6))
+        basic = ttk.Frame(params)
+        basic.grid(row=1, column=0, sticky="w", padx=8)
+        basic_specs = (
+            ("抽帧数", self.frames_var, 4, 48),
+            ("汉明距离 ≤", self.dist_var, 0, 32),
             ("时长容差 %", self.dtol_var, 1, 50),
-            ("跳过短于（秒）", self.vmin_var, 0, 600),
-            ("合集抽帧间隔（秒）", self.dense_interval_var, 1, 10),
+            ("跳过短于(秒)", self.vmin_var, 0, 600),
         )
-        for r, (text, var, lo, hi) in enumerate(labels):
-            ttk.Label(grid, text=text, style="Muted.TLabel").grid(
-                row=r, column=0, sticky="w", padx=(0, 8), pady=2)
-            ttk.Spinbox(grid, from_=lo, to=hi, width=5, textvariable=var,
-                        justify="center").grid(row=r, column=1, sticky="w", pady=2)
-        pf = ttk.Frame(params)
-        pf.grid(row=1, column=0, sticky="w", padx=8, pady=(2, 2))
-        ttk.Label(pf, text="逐帧解码", style="Muted.TLabel").pack(side="left", padx=(0, 6))
-        self.decode_box = ttk.Combobox(pf, textvariable=self.decode_var,
+        for i, (text, var, lo, hi) in enumerate(basic_specs):
+            r, c = divmod(i, 2)
+            ttk.Label(basic, text=text, style="Muted.TLabel").grid(
+                row=r, column=c * 2, sticky="w", padx=(0, 6), pady=3)
+            ttk.Spinbox(basic, from_=lo, to=hi, width=5, textvariable=var,
+                        justify="center").grid(row=r, column=c * 2 + 1,
+                                              sticky="w", padx=(0, 16), pady=3)
+        ttk.Separator(params, orient="horizontal").grid(
+            row=2, column=0, sticky="ew", padx=8, pady=(8, 6))
+        ttk.Label(params, text="合集收录　勾选「含合集收录」后生效",
+                  style="Muted.TLabel").grid(row=3, column=0, sticky="w",
+                                            padx=8, pady=(0, 6))
+        dense = ttk.Frame(params)
+        dense.grid(row=4, column=0, sticky="w", padx=8)
+        ttk.Label(dense, text="抽帧间隔(秒)", style="Muted.TLabel").grid(
+            row=0, column=0, sticky="w", padx=(0, 6))
+        ttk.Spinbox(dense, from_=1, to=10, width=5,
+                    textvariable=self.dense_interval_var,
+                    justify="center").grid(row=0, column=1, sticky="w", padx=(0, 16))
+        ttk.Label(dense, text="逐帧解码", style="Muted.TLabel").grid(
+            row=0, column=2, sticky="w", padx=(0, 6))
+        self.decode_box = ttk.Combobox(dense, textvariable=self.decode_var,
                                        width=self._fit_combo_width(
                                            [label for label, _ in DECODE_MODES]),
                                        state="readonly",
                                        values=[label for label, _ in DECODE_MODES])
-        self.decode_box.pack(side="left")
+        self.decode_box.grid(row=0, column=3, sticky="w")
         self.decode_box.bind("<<ComboboxSelected>>", lambda _e: self._update_decode_hint())
-        # 不设 wraplength：提示就一行，让卡片按内容长，比强行折行后三张卡高矮不齐好
         self.decode_hint = ttk.Label(params, text="", style="Muted.TLabel", justify="left")
-        self.decode_hint.grid(row=2, column=0, sticky="w", padx=8)
+        self.decode_hint.grid(row=5, column=0, sticky="w", padx=8, pady=(8, 0))
         self._update_decode_hint()
         self.ffmpeg_hint = ttk.Label(params, text="", style="Muted.TLabel", justify="left",
                                      wraplength=460)
-        self.ffmpeg_hint.grid(row=3, column=0, sticky="w", padx=8, pady=(0, 6))
+        self.ffmpeg_hint.grid(row=6, column=0, sticky="w", padx=8, pady=(0, 2))
         ff = find_ffmpeg()
         self.ffmpeg_ok = bool(ff)
         self._update_ffmpeg_hint()
 
-        # ===== 结果区：摘要条 + 工具条（排序 / 查找 / 批量动作）+ 表格 =====
+        # ===== 结果区：KPI 概览卡 + 工具条 + 表格 =====
         mid = ttk.Frame(wrap)
         mid.pack(fill="both", expand=True, padx=8, pady=(0, 6))
         mid.columnconfigure(0, weight=1)
         mid.rowconfigure(2, weight=1)
 
-        # —— 摘要条：把「能释放多少 / 有几组还不敢删」抬到决策位 ——
-        # 三组数字统一「标签在前、数值在后、等距分栏」，数值用等宽字体才压得住纵向扫读
-        self.summary_bar = tk.Frame(mid, highlightthickness=1)
-        self.summary_bar.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 6))
+        # —— 三张概览卡：「可释放」是全页唯一视觉焦点，口径直接写在卡内 ——
+        self.summary_bar = tk.Frame(mid, highlightthickness=0)
+        self.summary_bar.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 8))
+        for col, weight in enumerate((1, 1, 1, 2)):
+            self.summary_bar.columnconfigure(col, weight=weight, uniform="kpi")
+        t0 = self.t
+        self.kpi_frames, self.kpi_notes = [], []
         self.stat_widgets = []
-        for key, caption, tip in (
-                ("free", "可释放", "只统计「内容完全相同」的重复文件里，每组保留一份之后多出来的体积；"
-                 "功能一与功能二的组不计入"),
-                ("groups", "结果组", "四个功能加起来的分组总数"),
-                ("pending", "待确认组（功能一）",
-                 "功能一里结论是「未校验内容」或「内容不同」的组数 —— 这些不能只留一个，"
-                 "得人工看")):
-            cap = tk.Label(self.summary_bar, text=caption, font=self.fnt["sm"], anchor="e")
-            cap.pack(side="left", padx=(18, 6), pady=6)
-            lab = tk.Label(self.summary_bar, text="—", font=self.fnt["stat"], anchor="w")
-            lab.pack(side="left")
-            for w in (lab, cap):   # 口径说明挂在悬停提示上：摘要条只放数字和短标签
+        kpi_specs = (
+            ("free", "可释放", "仅逐字节相同组多出的体积",
+             "只统计「内容完全相同」的重复文件里，每组保留一份之后多出来的体积；"
+             "功能一与功能二的组不计入"),
+            ("groups", "结果组", "四个功能合计", "四个功能加起来的分组总数"),
+            ("pending", "待确认组（功能一）", "未校验 / 内容不同，需人工看",
+             "功能一里结论是「未校验内容」或「内容不同」的组数 —— 这些不能只留一个，"
+             "得人工看"),
+        )
+        for col, (key, caption, short, tip) in enumerate(kpi_specs):
+            card = tk.Frame(self.summary_bar, highlightthickness=1,
+                            highlightbackground=t0["border"], bg=t0["surface"])
+            card.grid(row=0, column=col, sticky="nsew", padx=(0, 8))
+            cap = tk.Label(card, text=caption, font=self.fnt["sm"], anchor="w",
+                           bg=t0["surface"], fg=t0["text3"])
+            cap.pack(fill="x", padx=12, pady=(6, 0))
+            lab = tk.Label(card, text="—", font=self.fnt["stat"], anchor="w",
+                           bg=t0["surface"], fg=t0["text1"])
+            lab.pack(fill="x", padx=12)
+            note = tk.Label(card, text=short, font=self.fnt["sm"], anchor="w",
+                            bg=t0["surface"], fg=t0["text3"], justify="left",
+                            wraplength=180)
+            note.pack(fill="x", padx=12, pady=(0, 6))
+            for w in (lab, cap, note):   # 完整口径仍可悬停查看
                 w.bind("<Enter>", lambda e, txt=tip: self._show_text_tip(
                     txt, e.x_root, e.y_root))
                 w.bind("<Leave>", self._hide_tip)
+            self.kpi_frames.append(card)
+            self.kpi_notes.append(note)
             self.stat_widgets.append((key, lab, cap, tip))
         self.stat_free, self.stat_groups, self.stat_pending = (
             (w[1], w[2]) for w in self.stat_widgets)
-        # 中间这段空档说「Delete / 移入回收站 现在会作用于什么」，免得只有右侧两个按钮孤零零
+
+        # —— 操作面板：选中情况 + 两个动作，危险按钮改红描边 ——
+        act = tk.Frame(self.summary_bar, highlightthickness=1,
+                       highlightbackground=t0["border"], bg=t0["surface"])
+        act.grid(row=0, column=3, sticky="nsew")
+        self.kpi_frames.append(act)
         self.sel_var = tk.StringVar(value="")
-        self.sel_label = tk.Label(self.summary_bar, textvariable=self.sel_var,
-                                  font=self.fnt["sm"], anchor="w")
-        self.sel_label.pack(side="left", fill="x", expand=True, padx=(18, 12))
-        # 危险动作放最右、和上面的安全动作拉开一段距离（side=right 先 pack 的靠边）
-        self.btn_del = ttk.Button(self.summary_bar, text="移入回收站",
-                                  style="Danger.TButton", command=self.menu_delete)
-        self.btn_del.pack(side="right", padx=(0, 12), pady=4)
-        self.btn_keep = ttk.Button(self.summary_bar, text="选中可安全删除的副本",
+        self.sel_label = tk.Label(act, textvariable=self.sel_var,
+                                  font=self.fnt["sm"], anchor="w",
+                                  bg=t0["surface"], fg=t0["text3"])
+        self.sel_label.pack(fill="x", padx=12, pady=(10, 6))
+        self.act_btns = tk.Frame(act, bg=t0["surface"])
+        self.act_btns.pack(fill="x", padx=12, pady=(0, 10))
+        self.btn_keep = ttk.Button(self.act_btns, text="选中可安全删除的副本",
                                    command=self.select_deletable_copies)
-        self.btn_keep.pack(side="right", padx=(0, 26), pady=4)
+        self.btn_keep.pack(side="left")
+        self.btn_del = ttk.Button(self.act_btns, text="移入回收站",
+                                  style="DangerOutline.TButton", command=self.menu_delete)
+        self.btn_del.pack(side="right")
 
         toolbar = ttk.Frame(mid)
-        toolbar.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(0, 4))
-        ttk.Label(toolbar, text="排序", style="Muted.TLabel").pack(side="left", padx=(2, 6))
-        sort_box = ttk.Combobox(toolbar, textvariable=self.sort_var, width=17, state="readonly",
-                                values=["大小降序（大 → 小）", "大小升序（小 → 大）"])
-        sort_box.pack(side="left", padx=(0, 16))
-        sort_box.bind("<<ComboboxSelected>>", lambda _e: self.render())
+        toolbar.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(0, 6))
         ttk.Label(toolbar, text="结果内查找", style="Muted.TLabel").pack(side="left", padx=(0, 6))
         self.filter_var = tk.StringVar()
-        self.filter_entry = ttk.Entry(toolbar, textvariable=self.filter_var, width=24)
+        self.filter_entry = ttk.Entry(toolbar, textvariable=self.filter_var, width=20)
         self.filter_entry.pack(side="left")
         self.filter_entry.bind("<KeyRelease>", lambda _e: self.apply_filter())
         self.filter_entry.bind("<Escape>", lambda _e: (self.filter_var.set(""),
                                                         self.apply_filter()))
-        self.filter_hint = ttk.Label(toolbar, text="（命中行标黄；按表头可再排序）",
+        ttk.Label(toolbar, text="排序", style="Muted.TLabel").pack(side="left", padx=(16, 6))
+        sort_box = ttk.Combobox(toolbar, textvariable=self.sort_var, width=17, state="readonly",
+                                values=["大小降序（大 → 小）", "大小升序（小 → 大）"])
+        sort_box.pack(side="left")
+        sort_box.bind("<<ComboboxSelected>>", lambda _e: self.render())
+        self.filter_hint = ttk.Label(toolbar, text="（表头可排序）",
                                      style="Muted.TLabel")
         self.filter_hint.pack(side="left", padx=(8, 0))
-        for text, cmd in reversed([("清空缓存", self.clear_cache),
-                                   ("缓存清单", self.show_cache),
-                                   ("读取缓存", self.load_cached_result),
-                                   ("复制结果", self.copy_report),
-                                   ("导出报告(CSV)", self.export_csv)]):
-            ttk.Button(toolbar, text=text, command=cmd).pack(side="right", padx=(0, 5))
+        # 5 个按钮全部常驻；只按语义分两组 + 一条竖线，不收进「更多」
+        right = ttk.Frame(toolbar)
+        right.pack(side="right")
+        for text, cmd in (("导出报告(CSV)", self.export_csv),
+                          ("复制结果", self.copy_report)):
+            ttk.Button(right, text=text, command=cmd, style="Tool.TButton").pack(
+                side="left", padx=(0, 4))
+        ttk.Separator(right, orient="vertical").pack(side="left", fill="y", padx=4)
+        for text, cmd in (("读取缓存", self.load_cached_result),
+                          ("缓存清单", self.show_cache),
+                          ("清空缓存", self.clear_cache)):
+            ttk.Button(right, text=text, command=cmd, style="Tool.TButton").pack(
+                side="left", padx=(0, 4))
 
         self.tree = ttk.Treeview(mid, columns=COLUMNS, show="tree headings",
                                  selectmode="extended")
@@ -3876,28 +4141,37 @@ class App:
         self.tree.bind("<Control-c>", self._key_copy)
         self.tree.bind("<Control-C>", self._key_copy)
 
-        # ===== 底部：状态文字 + 进度 =====
+        # ===== 底部：一行状态栏（语义点 + 状态文字 + 进度），帮助移到页头 =====
         bottom = ttk.Frame(wrap)
-        bottom.pack(fill="x", padx=0, pady=(0, 4))
+        bottom.pack(fill="x", padx=8, pady=(0, 8))
         self.progress = ttk.Progressbar(bottom, mode="determinate", length=200, maximum=100,
                                         value=0)
-        self.progress.pack(side="right", padx=(8, 10))
+        self.progress.pack(side="right", padx=(8, 0))
         self.pct_var = tk.StringVar(value="")
         self.pct_label = ttk.Label(bottom, textvariable=self.pct_var, style="Pct.TLabel",
                                    width=5, anchor="e")
-        self.pct_label.pack(side="right")
+        self.pct_label.pack(side="right", padx=(0, 8))
+        self.rescan_btn = ttk.Button(bottom, text="全部用 OpenCV 重扫",
+                                     style="Tool.TButton",
+                                     command=self._rescan_with_opencv)
+        self.rescan_btn.pack(side="right", padx=(0, 8))
+        self.rescan_btn.pack_forget()
+        self.status_dot = tk.Label(bottom, text="●", font=self.fnt["sm"],
+                                   bg=self.t["window"], fg=self.t["text3"])
+        self.status_dot.pack(side="left", padx=(0, 6))
         ttk.Label(bottom, textvariable=self.status_var, anchor="w", justify="left",
                   style="Muted.TLabel", wraplength=1000).pack(side="left", fill="x",
-                                                              expand=True, padx=(6, 8))
+                                                              expand=True)
 
-        # 提示（挂在 wrap 里：root 默认底色是系统灰，与卡片区会有色差）
+        # 帮助内容一条不删，改成页头「? 使用帮助」按需查看；不再常驻占一行
         self.tip_label = ttk.Label(
             wrap,
-            text="提示：双击打开文件 · 右键打开所在文件夹 / 复制 / 删除 · 点表头排序 · 「结果内查找」过滤 · "
-                 "Ctrl+C 复制 · Delete 删除 · PageUp/PageDown 整组展开 · 悬停 0.4 秒看完整路径",
+            text="提示：双击打开文件 · 右键打开所在文件夹 / 复制 / 删除 · 点表头排序 · "
+                 "「结果内查找」过滤 · Ctrl+C 复制 · Delete 删除 · "
+                 "PageUp/PageDown 整组展开 · 悬停 0.4 秒看完整路径",
             style="Muted.TLabel", justify="left", wraplength=1290,
         )
-        self.tip_label.pack(fill="x", padx=8, pady=(0, 8))
+        self.status_var.trace_add("write", self._sync_status_dot)
         self._repaint()
 
     # ---------------- 主题 ----------------
@@ -3917,12 +4191,25 @@ class App:
         self.menu.configure(bg=t["surface"], fg=t["text1"], activebackground=t["sel_bg"],
                             activeforeground=t["sel_text"], selectcolor=t["surface"],
                             borderwidth=0, relief="flat", font=fnt["ui"])
-        self.summary_bar.configure(bg=t["surface"], highlightbackground=t["border"])
+        self.summary_bar.configure(bg=t["window"])
+        self.head_title.configure(bg=t["window"], fg=t["text1"])
+        self.head_sub.configure(bg=t["window"], fg=t["text3"])
+        for frame in getattr(self, "kpi_frames", ()):
+            frame.configure(bg=t["surface"], highlightbackground=t["border"])
+        for note in getattr(self, "kpi_notes", ()):
+            note.configure(bg=t["surface"], fg=t["text3"])
+        if hasattr(self, "act_btns"):
+            self.act_btns.configure(bg=t["surface"])
         for _key, lab, cap, _tip in self.stat_widgets:
             lab.configure(bg=t["surface"], fg=t["text1"], font=fnt["stat"])
             cap.configure(bg=t["surface"], fg=t["text3"], font=fnt["sm"])
         self.sel_label.configure(bg=t["surface"], fg=t["text3"], font=fnt["sm"])
-        self.stat_pending[0].configure(fg=t["warn"])
+        # 0 项待确认是「正常」，不该挂警告色；>0 才提示需要人工判断
+        pv = self.stat_pending[0].cget("text")
+        self.stat_pending[0].configure(fg=t["warn"] if pv not in ("0", "—") else t["text1"])
+        # 行首语义色条：原地重画，不能换 PhotoImage 对象（旧行会拿到死图）
+        self._bar_imgs = ensure_bar_images(self.root, t)
+        self._sync_status_dot()
         self._update_ffmpeg_hint()
         self.tree.tag_configure("section", font=fnt["sec"], background=t["surface_alt"],
                                 foreground=t["text1"])
@@ -3933,11 +4220,13 @@ class App:
         self.tree.tag_configure("matched", font=fnt["ui"], background=t["hit_bg"],
                                 foreground=t["hit_text"])
         self.tree.tag_configure("dim", font=fnt["ui"], foreground=t["disabled"])
-        for tag, fg, bg in (("v_ok", "ok", "ok_bg"), ("v_warn", "warn", "warn_bg"),
-                            ("v_info", "info", "info_bg"),
-                            ("v_plain", "text1", "surface")):
-            # 组行按「结论」整行上色：Treeview 不能逐单元格着色，而结论恰好只在组行上出现
-            self.tree.tag_configure(tag, font=fnt["ui_b"], background=t[bg], foreground=t[fg])
+        # v0.4.0 状态色收敛：组行只留「极浅语义底 + 行首 3px 色条 + 结论列符号」，
+        # 整行文字一律用主文本色。此前整行染绿/染蓝会把每一行的决策权重都拉平，
+        # 而且 Treeview 本来就不能逐单元格着色，整行彩色是拿可读性换装饰。
+        for tag, bg in (("v_ok", "ok_bg"), ("v_warn", "warn_bg"),
+                        ("v_info", "info_bg"), ("v_plain", "surface")):
+            self.tree.tag_configure(tag, font=fnt["ui_b"], background=t[bg],
+                                    foreground=t["text1"])
         self.tree.tag_configure("v_hit", font=fnt["ui_b"], background=t["hit_bg"],
                                 foreground=t["hit_text"])
         for box in (self.theme_box, self.density_box, self.decode_box):
@@ -3971,6 +4260,21 @@ class App:
         if hasattr(self, "decode_hint"):
             self.decode_hint.configure(
                 text="· " + DECODE_HINTS.get(self._decode_code(), ""))
+
+    def _show_help(self) -> None:
+        """v0.4.0：底部那行快捷键提示内容一条没删，改成页头按需查看。"""
+        messagebox.showinfo("使用帮助", self.tip_label.cget("text"), parent=self.root)
+
+    def _sync_status_dot(self, *_args) -> None:
+        """状态栏语义点：按状态文字里的关键词上色，纯表现层，不碰状态机。"""
+        if not hasattr(self, "status_dot"):
+            return
+        s, t = self.status_var.get(), self.t
+        color = (t["danger"] if any(k in s for k in ("失败", "错误", "无法")) else
+                 t["ok"] if any(k in s for k in ("完成", "已选中", "已选")) else
+                 t["accent"] if any(k in s for k in ("扫描", "正在", "继续", "暂停")) else
+                 t["text3"])
+        self.status_dot.configure(foreground=color, background=t["window"])
 
     # ---------------- 结果表：路径省略与悬停提示 ----------------
     def _fit_combo_width(self, texts, extra: int = 4) -> int:
@@ -4080,7 +4384,26 @@ class App:
         self.stat_free[0].configure(text=free)
         self.stat_groups[0].configure(text=groups)
         self.stat_pending[0].configure(text=pending)
+        self._sync_rescan_button()
         self._update_del_count()
+
+    def _sync_rescan_button(self) -> None:
+        if not hasattr(self, "rescan_btn"):
+            return
+        stats = (self.result.video_stats if self.result else None) or {}
+        show = bool(stats.get("incomparable"))
+        if show and not self.rescan_btn.winfo_manager():
+            self.rescan_btn.pack(side="right", padx=(0, 8))
+        elif not show and self.rescan_btn.winfo_manager():
+            self.rescan_btn.pack_forget()
+
+    def _rescan_with_opencv(self) -> None:
+        for text, code in DECODE_MODES:
+            if code == "cv":
+                self.decode_var.set(text)
+                break
+        self._update_decode_hint()
+        self.start_scan()
 
     def _update_del_count(self) -> None:
         """右侧红色按钮上的 N，和中间那句「Delete 现在会作用于什么」——两处必须同一个口径。"""
@@ -4312,7 +4635,7 @@ class App:
         return max(cast(lo), min(cast(hi), value))
 
     def _decode_code(self) -> str:
-        """把界面上的「逐帧解码」标签换成内部代码（auto/gpu/cpu）。"""
+        """把界面上的「逐帧解码」标签换成内部代码（auto/gpu/cpu/cv）。"""
         label = self.decode_var.get()
         for text, code in DECODE_MODES:
             if text == label:
@@ -4573,12 +4896,16 @@ class App:
         need_similar = (opts.get("need_similar", self.similar_var.get())
                         or opts.get("video_contain", self.dense_var.get()))
         if res.meta_groups:
+            n_pending = sum(1 for g in res.meta_groups if g.get("pending"))
             n_id = sum(1 for g in res.meta_groups if g["verified"] == "identical")
             n_df = sum(1 for g in res.meta_groups if g["verified"] == "different")
-            n_uc = sum(1 for g in res.meta_groups if g["verified"] == "unchecked")
+            n_uc = sum(1 for g in res.meta_groups
+                       if g["verified"] == "unchecked" and not g.get("pending"))
             desc = [f"确认相同 {n_id}" if n_id else "",
                     f"不同版本 {n_df}" if n_df else "",
-                    f"未校验 {n_uc}" if n_uc else ""]
+                    f"未校验 {n_uc}" if n_uc else "",
+                    (f"{n_pending} 组内容未校验" if res.stopped
+                     else f"正在校验 {n_pending} 组内容…") if n_pending else ""]
             desc = " / ".join(x for x in desc if x)
             n_apx = sum(1 for g in res.meta_groups if g.get("approx"))
             parts.append(f"功能一（名字+大小+时长三同）{len(res.meta_groups)} 组"
@@ -4608,6 +4935,28 @@ class App:
             bad = (res.video_stats or {}).get("undecodable") or []
             if bad:
                 parts.append(f"{len(bad)} 个视频无法解码（已跳过）")
+            incomparable = (res.video_stats or {}).get("incomparable") or 0
+            if incomparable:
+                parts.append(f"有 {incomparable:,} 对候选因解码管线不同未能比较"
+                             "（可用「全部用 OpenCV 重扫」）")
+        timings = res.timings or {}
+        tparts = []
+        for key, label in (("walk", "遍历"), ("meta_read", "读容器信息"),
+                           ("meta_verify", "三同校验"), ("content", "内容查重"),
+                           ("name", "同名"), ("video", "视频检测"),
+                           ("cache_write", "写缓存")):
+            value = timings.get(key)
+            if value:
+                tparts.append(f"{label} {value:.1f}s")
+        vt = (res.video_stats or {}).get("timings") or {}
+        if vt.get("decode"):
+            tparts.append(f"抽帧 {vt['decode']:.1f}s"
+                          f"（冷 {vt.get('decode_cold', 0.0):.1f}s"
+                          f" / 热 {vt.get('decode_warm', 0.0):.1f}s）")
+        if vt.get("compare"):
+            tparts.append(f"视频比对 {vt['compare']:.1f}s")
+        if tparts:
+            parts.append("耗时：" + "，".join(tparts))
         if res.errors:
             parts.append(f"跳过 {len(res.errors)} 个无法读取的项")
         if res.stopped:
@@ -4629,9 +4978,11 @@ class App:
 
     def render(self) -> None:
         self._hide_tip()
+        sel_paths, sel_groups = self._selection_identity()
         self.tree.delete(*self.tree.get_children())
         self.group_meta.clear()
         self._lazy_nodes.clear()
+        self._lazy_paths.clear()
         self._full_path.clear()
         self._group_safe.clear()
         self._note.clear()
@@ -4699,15 +5050,21 @@ class App:
         else:
             self.lazy_note = ""
         self._snapshot_tree()
+        self._restore_selection(sel_paths, sel_groups)
         self._update_summary()
         if self.filter_var.get().strip():
             self.apply_filter()
+
+    def _bar(self, tag: str):
+        """行首语义色条。_bar_imgs 由 _repaint() 建，取不到就返回 None（不带图）。"""
+        imgs = getattr(self, "_bar_imgs", None)
+        return imgs[BAR_BY_TAG.get(tag, "plain")] if imgs else None
 
     def _add_section(self, show_all, title, groups, files, total, note) -> str:
         """分区行也落进列网格：组数进「结论」列、体积进大小/字节数列、
         说明进路径列 —— 分区标题不再是一句会被裁切的长文本。"""
         return self.tree.insert(
-            "", "end", text=title,
+            "", "end", text=title, image=self._bar("section"),
             values=row_values(verdict=f"{groups} 组", size=human_size(total),
                               bytes_=f"{total:,}", meta=f"{files} 个文件", path=note),
             open=show_all, tags=("section",))
@@ -4767,7 +5124,7 @@ class App:
             parent, "end", text=f"第 {index} 组 · {len(items)} 个文件 · 合计",
             values=row_values(verdict=verdict, size=human_size(total), bytes_=f"{total:,}",
                               meta="大的在前" if desc else "小的在前", path=note),
-            open=not lazy, tags=(vtag,),
+            image=self._bar(vtag), open=not lazy, tags=(vtag,),
         )
         self.group_meta[node] = (kind, index)
         hardlinks = self._hardlink_paths(items)
@@ -4791,6 +5148,7 @@ class App:
 
         if lazy:
             self._lazy_nodes[node] = fill      # 等用户展开这一组时再插
+            self._lazy_paths[node] = {p for p, _s, _n in items}
         else:
             fill()
 
@@ -4803,6 +5161,14 @@ class App:
                                  "重编码 / 不同版本，需人工取舍"),
                    "unchecked": (V_UNCHECKED, "v_warn",
                                  f"超过 {human_size(NAME_HASH_LIMIT)}，没做全文比对")}[group["verified"]]
+        if group["verified"] == "unchecked":
+            if group.get("pending"):
+                phase = self.result.phase if self.result else ""
+                verdict = (V_UNCHECKED, "v_warn",
+                           "扫描被停止，内容尚未校验" if "停止" in phase
+                           else "正在校验内容…（还没比对完）")
+            elif size <= NAME_HASH_LIMIT:
+                verdict = (V_UNCHECKED, "v_warn", "内容校验失败，未能确认")
         apx = group.get("approx")
         node = self.tree.insert(
             parent, "end",
@@ -4811,7 +5177,7 @@ class App:
                               meta=f"时长 {mmss(dur)}",
                               path=(f"名字近似（前缀「{apx}」）；" if apx else "")
                                    + verdict[2]),
-            open=not lazy, tags=(verdict[1],),
+            image=self._bar(verdict[1]), open=not lazy, tags=(verdict[1],),
         )
         self.group_meta[node] = ("三同", index)
         safe = verdict[1] == "v_ok"
@@ -4830,6 +5196,7 @@ class App:
 
         if lazy:
             self._lazy_nodes[node] = fill
+            self._lazy_paths[node] = set(paths)
         else:
             fill()
 
@@ -4860,7 +5227,7 @@ class App:
                                    + (f" · 平均相似度 {group['avg_sim']:.1f}%"
                                       if group.get("avg_sim") is not None else ""),
                               path=note),
-            open=not lazy, tags=("v_info",),
+            image=self._bar("v_info"), open=not lazy, tags=("v_info",),
         )
         self.group_meta[node] = ("相似视频", index)
         # 功能二的组一律不进「一键选中」：同内容 ≠ 可随便删
@@ -4903,6 +5270,7 @@ class App:
 
         if lazy:
             self._lazy_nodes[node] = fill      # 等用户展开这一组时再插
+            self._lazy_paths[node] = {row["path"] for row in items}
         else:
             fill()
 
@@ -4961,6 +5329,44 @@ class App:
             if paths:
                 return paths
         return self._selected_paths()
+
+    def _selection_identity(self) -> tuple[set, set]:
+        """重绘会清空整棵树：先记下选中的文件路径与组身份，重建后再找回。"""
+        paths: set = set()
+        groups: set = set()
+        for item in self.tree.selection():
+            meta = self.group_meta.get(item)
+            if meta is None:
+                continue
+            if len(meta) == 3:
+                paths.add(meta[2])
+            else:
+                groups.add(meta)
+        return paths, groups
+
+    def _restore_selection(self, paths: set, groups: set) -> None:
+        if not paths and not groups:
+            return
+        wanted = set(paths)
+        for node, fill in list(self._lazy_nodes.items()):
+            known = self._lazy_paths.get(node)
+            if known and wanted & known:
+                self._lazy_nodes.pop(node, None)
+                fill()
+                self._record_children(node)
+                self.tree.item(node, open=True)
+        restore = []
+        for item, meta in self.group_meta.items():
+            if len(meta) == 3:
+                if meta[2] in wanted:
+                    restore.append(item)
+                    wanted.discard(meta[2])
+            elif meta in groups:
+                restore.append(item)
+        if restore:
+            self.tree.selection_set(tuple(restore))
+            self.tree.see(restore[0])
+        self._update_del_count()
 
     def _selected_paths(self) -> list[str]:
         paths: list[str] = []
