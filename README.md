@@ -1,6 +1,6 @@
 # Video Duplicate Check · 视频/文件重复查找工具 · v0.4.0
 
-一个单文件、几乎零依赖的 Windows 小工具（Python + Tkinter）：选一个文件夹，帮你找出——
+一个几乎零依赖的 Windows 小工具（Python + Tkinter，源码按功能拆成几个模块）：选一个文件夹，帮你找出——
 
 **功能一 · 名字+大小+时长「三同」**（先遍历、先出结果）
 只读视频容器的时长/分辨率（约 15ms/个，**不解码画面**），把「同名 + 同字节数 + 同时长」的视频归成一组；
@@ -83,8 +83,14 @@ python duplicate_finder.py --selftest <文件夹> --contain --decode=gpu  :: 强
 ## 目录结构
 
 ```
-duplicate_finder.py        主程序（单文件）
+duplicate_finder.py        入口 + 命令行自检（--version / --selftest）
+common.py                  应用常量、扫描闸门、小工具（无第三方依赖）
+cache.py                   指纹/哈希缓存、断点续扫存档、上次结果持久化
+video.py                   ffmpeg/OpenCV 抽帧、pHash、相似与合集包含比对
+core.py                    遍历、内容查重、三同分组（与界面无关）
+ui.py                      主题设计系统 + Tkinter 主窗口
 启动工具.bat                静默启动器
+启动工具.pyw                无控制台窗口启动器（双击）
 launch_with_log.bat        带日志窗口的启动器（排错用）
 使用说明.md                 完整文档：用法、原理、性能实测、限制
 tests/test_regression.py   主回归套件（标准库 unittest，不用装任何东西）

@@ -33,6 +33,7 @@ ROOT = os.path.dirname(HERE)                 # 工具目录（duplicate_finder.p
 sys.path.insert(0, ROOT)
 
 import duplicate_finder as m  # noqa: E402
+import core  # noqa: E402  # 打桩打在定义模块上（见 test_regression 说明）
 
 # 进程内反复创建/销毁 Tk 解释器是出了名的脆：GUI 测试起的扫描 worker 线程
 # 在 GC 时若回收到已销毁解释器的 Python 对象（tk.Variable / PhotoImage），
@@ -285,11 +286,11 @@ class ContentCacheTest(_ToolDirCase):
                     calls["n"] += 1
             return orig(path, limit, stop, cache)
 
-        m.read_hash = counting
+        core.read_hash = counting
         try:
             r2 = m.scan_folder(d, **self.ARGS)
         finally:
-            m.read_hash = orig
+            core.read_hash = orig
         self.assertEqual(self.groups_of(r1), self.groups_of(r2))
         self.assertGreater(calls["n"], 0, "第二次扫描应有缓存命中")
 
@@ -751,8 +752,8 @@ class GuiResumeTest(_ToolDirCase):
             time.sleep(0.008)
             return real_read_hash(path, *a, **k)
 
-        m.read_hash = slow_read_hash
-        self.addCleanup(setattr, m, "read_hash", real_read_hash)
+        core.read_hash = slow_read_hash
+        self.addCleanup(setattr, core, "read_hash", real_read_hash)
         self.app.folder_var.set(d)
         self.app.meta_var.set(False)
         self.app.similar_var.set(False)

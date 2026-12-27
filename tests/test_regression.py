@@ -27,6 +27,10 @@ ROOT = os.path.dirname(HERE)                 # 工具目录（duplicate_finder.p
 sys.path.insert(0, ROOT)
 
 import duplicate_finder as m  # noqa: E402
+# 拆分后打桩要打在定义模块上：patch 入口的再导出名不会影响模块内部调用
+import core  # noqa: E402
+import ui  # noqa: E402
+import video  # noqa: E402
 
 # 进程内反复创建/销毁 Tk 解释器是出了名的脆：本文件的 GUI 测试不起扫描
 # 线程，但同一进程里 test_pause_resume 的 GUI 测试会起——它的 worker 线程
@@ -200,11 +204,11 @@ class ContainsOrderTest(unittest.TestCase):
         def fake_probe(cv2, path, **kw):
             return entries[path][1]
 
-        m.probe_video_dense = fake_probe
+        video.probe_video_dense = fake_probe
         try:
             groups = m.scan_similar_videos(files, contain=True, dense_interval=2.0)
         finally:
-            m.probe_video_dense = real
+            video.probe_video_dense = real
         self.assertEqual(len(groups), 1, "应当合成 1 个合集包含组")
         return [os.path.basename(ps) for ps, _pl in groups[0]["contains"]]
 
@@ -419,7 +423,7 @@ class NameHashLimitTest(unittest.TestCase):
                 os.makedirs(os.path.join(d, sub))
                 with open(os.path.join(d, sub, "same.bin"), "wb") as fh:
                     fh.write(b"x" * 2048)
-            m.NAME_HASH_LIMIT = 1024        # 把门槛压到 1KB，让 2KB 的文件算「大文件」
+            core.NAME_HASH_LIMIT = ui.NAME_HASH_LIMIT = 1024        # 把门槛压到 1KB，让 2KB 的文件算「大文件」
             res = m.scan_folder(d, include_sub=True, min_size=1, need_content=False,
                                 need_name=True, need_similar=False)
             self.assertEqual(len(res.name_groups), 1)
@@ -438,7 +442,7 @@ class NameHashLimitTest(unittest.TestCase):
             finally:
                 pass        # 见 UiHintTest.tearDown：钉住就不销毁
         finally:
-            m.NAME_HASH_LIMIT = old
+            core.NAME_HASH_LIMIT = ui.NAME_HASH_LIMIT = old
             rm_rf(d)
 
 
@@ -709,8 +713,8 @@ class UiDesignSystemTest(unittest.TestCase):
         self.root.withdraw()
         # 主题偏好是全局状态：测试里固定成亮色，且不真写 ui_prefs.json
         real_save = m.save_ui_prefs
-        m.save_ui_prefs = lambda prefs: None
-        self.addCleanup(setattr, m, "save_ui_prefs", real_save)
+        ui.save_ui_prefs = lambda prefs: None
+        self.addCleanup(setattr, ui, "save_ui_prefs", real_save)
         self.app = m.App(self.root)
         self.app.theme_mode = "light"
         self.app._theme_now()
@@ -978,12 +982,12 @@ class MetaGroupSyntheticTest(unittest.TestCase):
                 fh.write(b"x" * 2048)
             paths.append(p)
         real = m.read_video_meta
-        m.read_video_meta = lambda path, *a, **k: meta
+        video.read_video_meta = lambda path, *a, **k: meta
         try:
             res = m.scan_folder(d, include_sub=True, min_size=1, need_content=False,
                                 need_name=False, need_meta=True, need_similar=False)
         finally:
-            m.read_video_meta = real
+            video.read_video_meta = real
         return res, set(paths)
 
     def test_three_same_identical(self):
@@ -1010,12 +1014,12 @@ class MetaGroupSyntheticTest(unittest.TestCase):
             metas[p] = {"dur": dur, "w": 1920, "h": 1080}
             paths.append(p)
         real = m.read_video_meta
-        m.read_video_meta = lambda path, *a, **k: metas[path]
+        video.read_video_meta = lambda path, *a, **k: metas[path]
         try:
             res = m.scan_folder(d, include_sub=True, min_size=1, need_content=False,
                                 need_name=False, need_meta=True, need_similar=False)
         finally:
-            m.read_video_meta = real
+            video.read_video_meta = real
         # 20.0 与 20.4 都四舍五入到 20；但两处文件名不同（a_0/a_1）→ 按名字不该分组，
         # 这里考察的是分组键的时长分量：同名的两个文件才组一组
         self.assertEqual(res.meta_groups, [], "名字不同不该进三同组")
@@ -1030,13 +1034,13 @@ class MetaGroupSyntheticTest(unittest.TestCase):
                 fh.write(blob)
         meta = {"dur": dur, "w": 1920, "h": 1080, "fps": 30, "codec": "h264"}
         real = m.read_video_meta
-        m.read_video_meta = lambda path, *a, **k: meta
+        video.read_video_meta = lambda path, *a, **k: meta
         try:
             return m.scan_folder(d, include_sub=True, min_size=1, need_content=False,
                                  need_name=False, need_meta=True, need_similar=False,
                                  need_meta_fuzzy=fuzzy, ignore_ext=ignore_ext)
         finally:
-            m.read_video_meta = real
+            video.read_video_meta = real
 
     def test_fuzzy_off_does_not_group_prefix_names(self):
         """用户场景关掉近似档：cumkey / cumkeysfm 名字不同 → 三同 0 组（精确档口径不变）。"""
@@ -1067,13 +1071,13 @@ class MetaGroupSyntheticTest(unittest.TestCase):
         with open(os.path.join(d2, "b", "cumkeysfm.mp4"), "wb") as fh:
             fh.write(b"y" * 3000)                        # 名字是前缀，但大小不同
         real = m.read_video_meta
-        m.read_video_meta = lambda path, *a, **k: {"dur": 20.0, "w": 1920, "h": 1080}
+        video.read_video_meta = lambda path, *a, **k: {"dur": 20.0, "w": 1920, "h": 1080}
         try:
             res2 = m.scan_folder(d2, include_sub=True, min_size=1, need_content=False,
                                  need_name=False, need_meta=True, need_similar=False,
                                  need_meta_fuzzy=True)
         finally:
-            m.read_video_meta = real
+            video.read_video_meta = real
         self.assertEqual(res2.meta_groups, [])
 
     def test_fuzzy_requires_same_duration(self):
@@ -1088,13 +1092,13 @@ class MetaGroupSyntheticTest(unittest.TestCase):
                 fh.write(b"x" * 2048)
             metas[p] = {"dur": dur, "w": 1920, "h": 1080}
         real = m.read_video_meta
-        m.read_video_meta = lambda path, *a, **k: metas[path]
+        video.read_video_meta = lambda path, *a, **k: metas[path]
         try:
             res = m.scan_folder(d, include_sub=True, min_size=1, need_content=False,
                                 need_name=False, need_meta=True, need_similar=False,
                                 need_meta_fuzzy=True)
         finally:
-            m.read_video_meta = real
+            video.read_video_meta = real
         self.assertEqual(res.meta_groups, [])
 
     def test_fuzzy_short_prefix_not_matched(self):
@@ -1142,13 +1146,13 @@ class MetaGroupSyntheticTest(unittest.TestCase):
         with open(os.path.join(d, "b", "cumkeysfm.mp4"), "wb") as fh:
             fh.write(b"y" * 2048)                       # 同大小不同内容
         real = m.read_video_meta
-        m.read_video_meta = lambda path, *a, **k: {"dur": 20.0, "w": 1920, "h": 1080}
+        video.read_video_meta = lambda path, *a, **k: {"dur": 20.0, "w": 1920, "h": 1080}
         try:
             res = m.scan_folder(d, include_sub=True, min_size=1, need_content=False,
                                 need_name=False, need_meta=True, need_similar=False,
                                 need_meta_fuzzy=True)
         finally:
-            m.read_video_meta = real
+            video.read_video_meta = real
         self.assertEqual(len(res.meta_groups), 1)
         self.assertEqual(res.meta_groups[0]["verified"], "different")
 
@@ -1361,14 +1365,14 @@ class LongCollectionGridTest(unittest.TestCase):
             return ["aa", "bb"], [0.0, interval]
 
         real_extract = m.ff_extract_hashes
-        m.ff_extract_hashes = fake_extract
+        video.ff_extract_hashes = fake_extract
         try:
             entry = m._via_ffmpeg(None, "ffmpeg", r"D:\fake\七小时合集.mp4",
                                   {"dur": 7 * 3600.0, "w": 1920, "h": 1080,
                                    "fps": 30.0, "codec": "h264"},
                                   "auto", m.HASH_SIZE, None, interval=1.0)
         finally:
-            m.ff_extract_hashes = real_extract
+            video.ff_extract_hashes = real_extract
         self.assertEqual(seen["interval"], 1.0, "7 小时@1 秒的网格被放大了")
         self.assertEqual(seen["max_frames"], m.DENSE_MAX_FRAMES)
         self.assertEqual(entry["interval"], 1.0)
@@ -1383,14 +1387,14 @@ class LongCollectionGridTest(unittest.TestCase):
             return ["aa", "bb"], [0.0, interval]
 
         real_extract = m.ff_extract_hashes
-        m.ff_extract_hashes = fake_extract
+        video.ff_extract_hashes = fake_extract
         try:
             m._via_ffmpeg(None, "ffmpeg", r"D:\fake\九小时合集.mp4",
                           {"dur": 9 * 3600.0, "w": 1920, "h": 1080,
                            "fps": 30.0, "codec": "h264"},
                           "auto", m.HASH_SIZE, None, interval=1.0)
         finally:
-            m.ff_extract_hashes = real_extract
+            video.ff_extract_hashes = real_extract
         self.assertGreater(seen["interval"], 1.0, "超长视频必须继续自动放大间隔")
 
 
@@ -1659,7 +1663,7 @@ class PipelineLockTest(unittest.TestCase):
             return e
 
         orig = m.probe_video
-        m.probe_video = fake
+        video.probe_video = fake
         try:
             stats = {}
             files = [(os.path.join(d, nm), 4096, nm) for nm in ("a.mp4", "b.mp4")]
@@ -1670,7 +1674,7 @@ class PipelineLockTest(unittest.TestCase):
                                            cache_path=os.path.join(d, "v.json"),
                                            stats=stats)
         finally:
-            m.probe_video = orig
+            video.probe_video = orig
         return groups, stats
 
     def test_cross_pipeline_pair_skipped_and_counted(self):
@@ -1733,14 +1737,14 @@ class ShortPrefilterTest(unittest.TestCase):
             return make_entry([0, 0, 0, 0], dur=20.0)
 
         orig = m.probe_video
-        m.probe_video = fake
+        video.probe_video = fake
         try:
             stats = {}
             files = [(p, 4096, os.path.basename(p)) for p in (short, long_)]
             m.scan_similar_videos(files, contain=False, min_seconds=3.0,
                                   cache_path=cache_path, stats=stats)
         finally:
-            m.probe_video = orig
+            video.probe_video = orig
         self.assertEqual(seen, [long_], "已知过短视频不应进入解码")
         self.assertEqual(stats.get("skipped_short"), 1)
 
@@ -1773,12 +1777,12 @@ class RescanModeTest(unittest.TestCase):
             e["pipe"] = "cv"
             return e
 
-        m.probe_video_dense = fake
+        video.probe_video_dense = fake
         try:
             groups = m.scan_similar_videos(files, contain=True, decode_mode="cv",
                                            cache_path=os.path.join(d, "v.json"))
         finally:
-            m.probe_video_dense = orig
+            video.probe_video_dense = orig
         self.assertEqual(seen_ff, [None, None])
         self.assertEqual(len(groups), 1)
 
