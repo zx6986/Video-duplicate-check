@@ -8,6 +8,7 @@ import time
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import duplicate_finder as m
+import core
 
 TOOL_CACHE = m.content_cache_path()
 
@@ -82,11 +83,11 @@ def counting_read_hash(path, limit=None, stop=None, cache=None):
         if key and cache.get(key):
             calls["n"] += 1
     return orig(path, limit, stop, cache)
-m.read_hash = counting_read_hash
+core.read_hash = counting_read_hash
 try:
     r2 = m.scan_folder(scan_dir, **ARGS)
 finally:
-    m.read_hash = orig
+    core.read_hash = orig
 g = lambda r: sorted(tuple(sorted(p for p, _, _ in x)) for x in r.content_groups)
 assert g(r1) == g(r2), "缓存复用后分组应一致"
 assert calls["n"] > 0, "第二次扫描应有缓存命中"
